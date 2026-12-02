@@ -64,17 +64,24 @@ internal static class CosmicProgress
         if (grade <= 0 || grade == DevGrade)
             return;
 
-        var prev = DevGrade;
         DevGrade = grade;
 
-        // 階段推進代表地形真的變了。網格快取鍵含 festival 層，而宇宙探索區的 festival
-        // 子編號是跟著建設階段走的，所以快取會自然失效重建；這裡
-        // 只需留下紀錄讓日後查 log 有跡可循。
-        if (prev != 0)
-            Service.Log.Information($"[CosmicProgress] 宇宙探索建設階段推進：{prev} -> {grade}（第 {CurrentPhase} 期）。自訂捷徑閘門會在下次建置網格時套用新階段。");
+        // 只影響 log 文案：DevGrade 是每個星球各一個值，換星球時跳動不是推進，
+        // 所以「推進」只拿同一區域上次記到的值比。網格快取跟著 festival 層自然失效，不靠這裡。
+        var territory = (uint)Service.ClientState.TerritoryType;
+        var name = Service.LuminaRow<Lumina.Excel.Sheets.TerritoryType>(territory)?.PlaceName.ValueNullable?.Name.ExtractText();
+        var zone = string.IsNullOrEmpty(name) ? $"區域 {territory}" : name;
+        var hadPrev = _lastGradeByTerritory.TryGetValue(territory, out var prevHere);
+        _lastGradeByTerritory[territory] = grade;
+
+        if (hadPrev && prevHere != grade)
+            Service.Log.Information($"[CosmicProgress] {zone}的宇宙探索建設階段推進：{prevHere} -> {grade}（第 {CurrentPhase} 期）。自訂捷徑閘門會在下次建置網格時套用新階段。");
         else
-            Service.Log.Information($"[CosmicProgress] 宇宙探索建設階段：{grade}（第 {CurrentPhase} 期）。");
+            Service.Log.Information($"[CosmicProgress] 目前在{zone}，宇宙探索建設階段：{grade}（第 {CurrentPhase} 期）。");
     }
+
+    // 只供 log 判斷「同一區域是否推進」；主執行緒專用（見類別的執行緒約定）。
+    private static readonly System.Collections.Generic.Dictionary<uint, int> _lastGradeByTerritory = [];
 
     private static int PhaseForGrade(int grade)
     {
