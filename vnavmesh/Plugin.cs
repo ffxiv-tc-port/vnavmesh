@@ -26,15 +26,27 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (!dalamud.ConfigDirectory.Exists)
             dalamud.ConfigDirectory.Create();
-        var dalamudRoot = dalamud.GetType().Assembly.
-                GetType("Dalamud.Service`1", true)!.MakeGenericType(dalamud.GetType().Assembly.GetType("Dalamud.Dalamud", true)!).
-                GetMethod("Get")!.Invoke(null, BindingFlags.Default, null, Array.Empty<object>(), null);
-        var dalamudStartInfo = (DalamudStartInfo)dalamudRoot?.GetType().GetProperty("StartInfo", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(dalamudRoot)!;
-        InteropGenerator.Runtime.Resolver.GetInstance.Setup(0, dalamudStartInfo.GameVersion?.ToString() ?? "", new(Path.Combine(dalamud.ConfigDirectory.FullName, "cs.json")));
-        FFXIVClientStructs.Interop.Generated.Addresses.Register();
-        InteropGenerator.Runtime.Resolver.GetInstance.Resolve();
+        // 與上游不同：包起來。ClientStructs 與 Dalamud 共用同一份（Private=false），Dalamud 啟動時已 Setup／Register／Resolve 過，
+        // 這三步實際上都是空操作；反射摸 Dalamud internal 型別一旦對不上，不包的話整個插件載入失敗。
+        Exception? csSetupError = null;
+        try
+        {
+            var dalamudRoot = dalamud.GetType().Assembly.
+                    GetType("Dalamud.Service`1", true)!.MakeGenericType(dalamud.GetType().Assembly.GetType("Dalamud.Dalamud", true)!).
+                    GetMethod("Get")!.Invoke(null, BindingFlags.Default, null, Array.Empty<object>(), null);
+            var dalamudStartInfo = (DalamudStartInfo)dalamudRoot?.GetType().GetProperty("StartInfo", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(dalamudRoot)!;
+            InteropGenerator.Runtime.Resolver.GetInstance.Setup(0, dalamudStartInfo.GameVersion?.ToString() ?? "", new(Path.Combine(dalamud.ConfigDirectory.FullName, "cs.json")));
+            FFXIVClientStructs.Interop.Generated.Addresses.Register();
+            InteropGenerator.Runtime.Resolver.GetInstance.Resolve();
+        }
+        catch (Exception ex)
+        {
+            csSetupError = ex;
+        }
 
         dalamud.Create<Service>();
+        if (csSetupError != null)
+            Service.Log.Information($"[Plugin] 略過 ClientStructs 位址解析的重複初始化（{csSetupError.GetType().Name}: {csSetupError.Message}）；Dalamud 啟動時已解析過，導航功能不受影響。");
         Localization.Init(dalamud.AssemblyLocation.DirectoryName);
         Service.Config.Load(dalamud.ConfigFile);
         Service.Config.Modified += () => Service.Config.Save(dalamud.ConfigFile);
