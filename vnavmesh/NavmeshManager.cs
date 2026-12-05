@@ -313,6 +313,12 @@ public sealed class NavmeshManager : IDisposable
 
                 Log($"Kicking off build for '{cacheKey}' (reload={allowLoadFromCache})");
                 var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, cancel), cancel);
+                // 已作廢的一代不發佈：發佈會觸發 OnNavmeshChanged，而排在後面的清除會再發佈一次 null。
+                if (cancel.IsCancellationRequested)
+                {
+                    Log($"Mesh for '{cacheKey}' cancelled before publish; discarding");
+                    return;
+                }
                 Log($"Mesh loaded: '{cacheKey}'");
                 PublishMesh(navmesh, new(navmesh));
             }, cts.Token);
@@ -450,9 +456,8 @@ public sealed class NavmeshManager : IDisposable
         }, combined.Token);
 
         // 🔴 遞減與 linked CTS 的釋放**必須掛在工作的完成回呼上**，不能只放在 body 裡：
-        //    ExecuteWhenIdle 底層是 Service.Framework.Run(...) ＝ TaskFactory.StartNew(delegate, token)，
-        //    而 TPL 在工作真正開始執行前發現 token 已取消時，會把工作直接標成 Canceled 而
-        //    **完全不執行 delegate** ⇒ 寫在 body 裡的話永遠不會跑。
+        //    ExecuteWhenIdle 輪到這一節時 token 已取消，就直接轉成 Canceled、**完全不執行 body**
+        //    ⇒ 寫在 body 裡的話永遠不會跑。
         _ = task.ContinueWith(_ =>
         {
             Interlocked.Decrement(ref _numActivePathfinds);
@@ -793,13 +798,18 @@ public sealed class NavmeshManager : IDisposable
                 using var stream = cache.OpenRead();
                 using var reader = new BinaryReader(stream);
                 var mesh = Navmesh.Deserialize(reader, customization.Version);
+                if (cancel.IsCancellationRequested)
+                {
+                    Log($"Cache read for '{cacheKey}' cancelled after {loadTimer.Value().TotalMilliseconds:f0} ms; discarding");
+                    cancel.ThrowIfCancellationRequested();
+                }
                 var tilesWithData = CountTilesWithData(mesh.Mesh);
                 customization.CustomizeMesh(mesh, layers);
                 // 放在 CustomizeMesh 之後：它擲例外會退回重建，這行只在快取真的被採用時出現。
                 Service.Log.Information($"[NavmeshManager] navmesh「{zone}」讀取快取：{mesh.Mesh.GetMaxTiles()} 個 tile（{tilesWithData} 個有資料）、耗時 {loadTimer.Value().TotalMilliseconds:f0} ms（快取鍵 {cacheKey}）");
                 return mesh;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 Log($"Failed to load cache: {ex}");
                 rebuildReason = $"快取無法使用：{ex.Message}";
@@ -832,6 +842,9 @@ public sealed class NavmeshManager : IDisposable
     }
 
     // 見 _taskChainLock 的說明：三個多載的讀-改-寫都必須在同一把鎖裡。
+    // 不變式：每一節都等前一節做完才判 token；token 刻意不交給 Framework.Run ——
+    // 開跑前被取消時排程器會把那一節當場轉成 Canceled、不等前一節，鏈上就會同時跑兩節。
+    // 已取消＝擲 OperationCanceledException（async lambda 轉成 Canceled），task 不執行。
     private void ExecuteWhenIdle(Action task, CancellationToken token)
     {
         lock (_taskChainLock)
@@ -841,8 +854,9 @@ public sealed class NavmeshManager : IDisposable
             {
                 await prev.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 _ = prev.Exception;
+                token.ThrowIfCancellationRequested();
                 task();
-            }, token);
+            });
         }
     }
 
@@ -855,10 +869,11 @@ public sealed class NavmeshManager : IDisposable
             {
                 await prev.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 _ = prev.Exception;
+                token.ThrowIfCancellationRequested();
                 var t = task(token);
                 await t.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 LogTaskError(t);
-            }, token);
+            });
         }
     }
 
@@ -871,11 +886,12 @@ public sealed class NavmeshManager : IDisposable
             {
                 await prev.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 _ = prev.Exception;
+                token.ThrowIfCancellationRequested();
                 var t = task(token);
                 await ((Task)t).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 LogTaskError(t);
                 return t.Result;
-            }, token);
+            });
             _lastLoadQueryTask = res;
             return res;
         }
