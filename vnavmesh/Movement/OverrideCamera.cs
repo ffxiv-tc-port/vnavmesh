@@ -45,7 +45,12 @@ public unsafe class OverrideCamera : IDisposable
         if (_rmiCameraHook != null)
             Service.Log.Information($"RMICamera address: 0x{_rmiCameraHook.Address:X}");
         else
+        {
             Service.Log.Error("RMICamera signature not found - camera auto-facing disabled");
+            FeatureHealth.Report("movement.camera",
+                "Aligning the camera to the movement direction is off (game function signature not found): movement itself is not affected.",
+                "[OverrideCamera] 找不到鏡頭轉向函式的特徵碼（遊戲改版後常見），只停用「將鏡頭對齊移動方向」：移動本身不受影響。");
+        }
     }
 
     public void Dispose()

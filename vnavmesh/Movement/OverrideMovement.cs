@@ -125,14 +125,19 @@ public unsafe class OverrideMovement : IDisposable
             _rmiWalkHook = null;
         }
 
+        // 停用時路徑照收、Path.IsRunning 照樣是 true，只有主視窗與 DTR 的停用清單看得出來。
         if (_rmiWalkHook != null)
             Service.Log.Information($"RMIWalk address: 0x{_rmiWalkHook.Address:X}");
         else
-            Service.Log.Error("RMIWalk hook unavailable - walk movement override disabled");
+            FeatureHealth.Report("movement.walk",
+                "Walking movement is off (game function signature not found): paths are still computed, but vnavmesh cannot move your character on foot.",
+                "RMIWalk hook unavailable - walk movement override disabled", severe: true);
         if (_rmiFlyHook != null)
             Service.Log.Information($"RMIFly address: 0x{_rmiFlyHook.Address:X}");
         else
-            Service.Log.Error("RMIFly signature not found - fly movement override disabled");
+            FeatureHealth.Report("movement.fly",
+                "Flying movement is off (game function signature not found): paths are still computed, but vnavmesh cannot move your character while flying.",
+                "RMIFly signature not found - fly movement override disabled", severe: true);
 
         Service.GameConfig.UiControlChanged += OnConfigChanged;
         UpdateLegacyMode();
