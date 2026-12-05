@@ -109,7 +109,8 @@ public class NavmeshBuilder
 
     // TODO this is kinda more complicated than it needs to be because we're trying to maintain tile order in the output mesh
     // keepIntermediates=false：各 tile 的高度場等中間資料建完即放掉並回傳空清單（只有偵錯視窗要看它們）；建出的網格不變。
-    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, bool keepIntermediates = true)
+    // cancel：已取消時，還沒拿到號誌的 tile 不再建置、不呼叫 onTileFinished（工作以 Canceled 結束）。
+    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, bool keepIntermediates = true, CancellationToken cancel = default)
     {
         var tasks = new List<Task<(DtMeshData?, VoxelMap?, RcBuilderResult?, int, int)>>();
 
@@ -137,6 +138,7 @@ public class NavmeshBuilder
                     TileScratch? scratch = null;
                     try
                     {
+                        cancel.ThrowIfCancellationRequested();
                         if (!keepIntermediates && !_tileScratch.TryTake(out scratch))
                             scratch = new TileScratch();
                         var (tile, vox, rc) = BuildTile(x0, z0, scratch);

@@ -65,15 +65,21 @@ public sealed class NavmeshManager : IDisposable
     // 建置進度被「N 條建置執行緒」寫、被框架／繪製／IPC 呼叫端讀。
     // float 沒有 Interlocked.Increment/Add，但有 Interlocked.CompareExchange(ref float,...)
     // ⇒ 用 CAS 迴圈累加(見 AddLoadProgress)。
-    private float _loadTaskProgress = -1;
+    // 每次載入各自一份、開始時換上、結束時只拿掉自己那份：被取消的建置還在收尾的 tile 只改自己那份，不動下一次的進度。
+    private sealed class LoadProgress
+    {
+        public float Value;
+    }
+
+    private LoadProgress? _loadTaskProgress;
 
     // negative if load task is not running, otherwise in [0, 1] range
-    public float LoadTaskProgress => Volatile.Read(ref _loadTaskProgress);
+    public float LoadTaskProgress => Volatile.Read(ref _loadTaskProgress) is { } p ? Volatile.Read(ref p.Value) : -1;
 
     /// <summary>
     /// 把建置進度往上加。<b>會從多條建置執行緒同時被呼叫</b>，所以走 CAS 迴圈而不是 +=。
     /// </summary>
-    private void AddLoadProgress(float delta)
+    private static void AddLoadProgress(LoadProgress progress, float delta)
     {
         // 讀到的舊值是別條執行緒剛寫的也沒關係：CompareExchange 回傳「比較當時的實際值」，
         // 與預期不符就代表有人插隊，重跑一次即可。競爭者最多 BuildMaxCores 條，而且
@@ -81,10 +87,10 @@ public sealed class NavmeshManager : IDisposable
         float old, updated;
         do
         {
-            old = Volatile.Read(ref _loadTaskProgress);
+            old = Volatile.Read(ref progress.Value);
             updated = old + delta;
         }
-        while (Interlocked.CompareExchange(ref _loadTaskProgress, updated, old) != old);
+        while (Interlocked.CompareExchange(ref progress.Value, updated, old) != old);
     }
 
     // 🔴 這個欄位的每一個存取點都自己標明同步手法，不要再加裸讀寫：
@@ -279,9 +285,10 @@ public sealed class NavmeshManager : IDisposable
             }
             ExecuteWhenIdle(async cancel =>
             {
-                Volatile.Write(ref _loadTaskProgress, 0f);
+                var progress = new LoadProgress();
+                Volatile.Write(ref _loadTaskProgress, progress);
 
-                using var resetLoadProgress = new OnDispose(() => Volatile.Write(ref _loadTaskProgress, -1f));
+                using var resetLoadProgress = new OnDispose(() => Interlocked.CompareExchange(ref _loadTaskProgress, null, progress));
 
                 var waitStart = DateTime.Now;
 
@@ -316,7 +323,7 @@ public sealed class NavmeshManager : IDisposable
                 }
 
                 Log($"Kicking off build for '{cacheKey}' (reload={allowLoadFromCache})");
-                var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, cancel), cancel);
+                var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, progress, cancel), cancel);
                 // 已作廢的一代不發佈：發佈會觸發 OnNavmeshChanged，而排在後面的清除會再發佈一次 null。
                 if (cancel.IsCancellationRequested)
                 {
@@ -338,7 +345,7 @@ public sealed class NavmeshManager : IDisposable
     {
         var now = DateTime.Now;
         var since = now - _lastIPCRebuild;
-        var buildInProgress = Volatile.Read(ref _loadTaskProgress) >= 0;
+        var buildInProgress = LoadTaskProgress >= 0;
 
         if ((since < IPCRebuildMinInterval || buildInProgress) && since < IPCRebuildHardCap)
         {
@@ -779,7 +786,7 @@ public sealed class NavmeshManager : IDisposable
         }, default);
     }
 
-    private Navmesh BuildNavmesh(SceneDefinition scene, string cacheKey, bool allowLoadFromCache, CancellationToken cancel)
+    private Navmesh BuildNavmesh(SceneDefinition scene, string cacheKey, bool allowLoadFromCache, LoadProgress progress, CancellationToken cancel)
     {
         Log($"Build task started: '{cacheKey}'");
         var customization = NavmeshCustomizationRegistry.ForTerritory(scene.TerritoryID);
@@ -827,9 +834,9 @@ public sealed class NavmeshManager : IDisposable
         var buildTimer = Timer.Create();
         builder.BuildTiles(() =>
         {
-            AddLoadProgress(deltaProgress);
+            AddLoadProgress(progress, deltaProgress);
             cancel.ThrowIfCancellationRequested();
-        }, keepIntermediates: false);
+        }, keepIntermediates: false, cancel);
         // 逐 tile 那行是 Verbose，整次建置只有這一行給使用者回報。
         Service.Log.Information($"[NavmeshManager] navmesh「{zone}」建好：{builder.TilesBuilt} 個 tile（{CountTilesWithData(builder.Navmesh.Mesh)} 個有資料）、耗時 {buildTimer.Value().TotalMilliseconds:f0} ms（{rebuildReason}；快取鍵 {cacheKey}）");
 
@@ -964,7 +971,7 @@ public sealed class NavmeshManager : IDisposable
             return;
         _lastPathfindStallReport = now;
 
-        var progress = Volatile.Read(ref _loadTaskProgress);
+        var progress = LoadTaskProgress;
         var progressStr = progress < 0 ? "未在建置" : $"建置中 {progress * 100:f0}%";
         var meshStr = Navmesh != null ? "已載入" : "未載入";
         Service.Log.Information(
