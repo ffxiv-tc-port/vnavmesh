@@ -15,7 +15,8 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
     public static readonly uint Magic = 0x444D564E; // 'NVMD'
     // 網格內容有變更就要 bump：不 bump 的話既有使用者一直吃舊快取、修正等於沒發生。
     // 反過來，bump 會讓所有使用者的每一張快取都重建，沒有內容變更不要動。
-    public static readonly uint Version = 26;
+    // 27：檔頭在自訂化版本之後多一格遊戲版本字串（見 Deserialize）。
+    public static readonly uint Version = 27;
 
     private const int BrotliBufferSize = 1 << 16;
 
@@ -40,8 +41,12 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         Default = 0x3F
     }
 
-    // throws an exception on failure
-    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion)
+    // throws an exception on failure；不比對遊戲版本（離線工具用）。
+    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion) => Deserialize(reader, expectedCustomizationVersion, null);
+
+    // 契約：expectedGameVersion 為 null 或空字串＝不比對遊戲版本（取不到版本時的退路，等同加這一格之前的行為）。
+    // 版本不同就擲，呼叫端退回從頭建置：改版可能改到既有區域的碰撞，而快取鍵裡沒有遊戲版本。
+    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion, string? expectedGameVersion)
     {
         var magic = reader.ReadUInt32();
         var version = reader.ReadUInt32();
@@ -50,6 +55,9 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         var customizationVersion = reader.ReadInt32();
         if (customizationVersion != expectedCustomizationVersion)
             throw new Exception("Outdated customization version");
+        var gameVersion = reader.ReadString();
+        if (!string.IsNullOrEmpty(expectedGameVersion) && gameVersion != expectedGameVersion)
+            throw new Exception($"遊戲版本不同（快取 {gameVersion}；目前 {expectedGameVersion}）");
 
         // BinaryReader／Writer 每個欄位都要讀寫一次底層串流，直接疊在 BrotliStream 上＝每個欄位進出解壓器一次；
         // 中間墊一層緩衝。檔案格式不變（解壓後逐位元組相同），不必 bump Version。
@@ -59,11 +67,14 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         return new(customizationVersion, mesh, volume);
     }
 
-    public void Serialize(BinaryWriter writer)
+    public void Serialize(BinaryWriter writer) => SerializeWithGameVersion(writer, "");
+
+    public void SerializeWithGameVersion(BinaryWriter writer, string gameVersion)
     {
         writer.Write(Magic);
         writer.Write(Version);
         writer.Write(CustomizationVersion);
+        writer.Write(gameVersion);
 
         using var compressedWriter = new BinaryWriter(new BufferedStream(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true), BrotliBufferSize));
         SerializeMesh(compressedWriter, Mesh);

@@ -127,6 +127,9 @@ public sealed class NavmeshManager : IDisposable
 
     private DirectoryInfo _cacheDir;
 
+    // 寫進快取檔頭、讀快取時比對（見 Navmesh.Deserialize）。空字串＝取不到，不比對。
+    private readonly string _gameVersion = "";
+
     // 🔴 IPC 全量重建的節流狀態。詳見 RebuildFromIPC 的說明。
     public static readonly TimeSpan IPCRebuildMinInterval = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan IPCRebuildHardCap = TimeSpan.FromMinutes(5);
@@ -150,6 +153,7 @@ public sealed class NavmeshManager : IDisposable
     public unsafe NavmeshManager(DirectoryInfo cacheDir)
     {
         _cacheDir = cacheDir;
+        _gameVersion = ReadGameVersion();
         cacheDir.Create(); // ensure directory exists
 
         // prepare a task with correct task scheduler that other tasks can be chained off
@@ -797,7 +801,7 @@ public sealed class NavmeshManager : IDisposable
                 var loadTimer = Timer.Create();
                 using var stream = cache.OpenRead();
                 using var reader = new BinaryReader(stream);
-                var mesh = Navmesh.Deserialize(reader, customization.Version);
+                var mesh = Navmesh.Deserialize(reader, customization.Version, _gameVersion);
                 if (cancel.IsCancellationRequested)
                 {
                     Log($"Cache read for '{cacheKey}' cancelled after {loadTimer.Value().TotalMilliseconds:f0} ms; discarding");
@@ -835,6 +839,25 @@ public sealed class NavmeshManager : IDisposable
         return builder.Navmesh;
     }
 
+    // 每個 sqpack 庫（ffxiv、ex1…）各自的 .ver 都串進去：改版時各庫的版號不一定一起動。
+    // 契約：不擲例外；取不到回空字串（＝不比對遊戲版本，快取照舊沿用）並記一行 Information。
+    internal static string ReadGameVersion()
+    {
+        try
+        {
+            var repos = Service.DataManager.GameData.Repositories;
+            var version = string.Join(';', repos.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key}={r.Value.Version?.Trim()}"));
+            if (repos.Count > 0 && repos.Values.All(r => !string.IsNullOrWhiteSpace(r.Version)))
+                return version;
+            Service.Log.Information($"[NavmeshManager] 讀不到完整的遊戲版本（{version}），導航網格快取不比對遊戲版本：改版後若區域碰撞有變，請用 /vnav rebuild。");
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Information($"[NavmeshManager] 讀不到遊戲版本（{ex.GetType().Name}: {ex.Message}），導航網格快取不比對遊戲版本：改版後若區域碰撞有變，請用 /vnav rebuild。");
+        }
+        return "";
+    }
+
     // 契約：不擲例外。寫不進去（被鎖、磁碟滿、兩個客戶端同時建同一區）只記一行 Information，剛建好的網格照用；
     // 先在記憶體序列化完、再「暫存檔→換名」寫入，目標檔不會是半截。
     private void WriteCache(Navmesh mesh, FileInfo cache, string zone)
@@ -846,7 +869,7 @@ public sealed class NavmeshManager : IDisposable
             using (var ms = new MemoryStream())
             {
                 using (var writer = new BinaryWriter(ms, System.Text.Encoding.UTF8, true))
-                    mesh.Serialize(writer);
+                    mesh.SerializeWithGameVersion(writer, _gameVersion ?? "");
                 bytes = ms.ToArray();
             }
             Dalamud.Utility.FilesystemUtil.WriteAllBytesSafe(cache.FullName, bytes);
