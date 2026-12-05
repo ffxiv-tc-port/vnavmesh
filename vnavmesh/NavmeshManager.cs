@@ -829,16 +829,40 @@ public sealed class NavmeshManager : IDisposable
         // 逐 tile 那行是 Verbose，整次建置只有這一行給使用者回報。
         Service.Log.Information($"[NavmeshManager] navmesh「{zone}」建好：{builder.TilesBuilt} 個 tile（{CountTilesWithData(builder.Navmesh.Mesh)} 個有資料）、耗時 {buildTimer.Value().TotalMilliseconds:f0} ms（{rebuildReason}；快取鍵 {cacheKey}）");
 
-        // write results to cache
-        {
-            Service.Log.Debug($"Writing cache: {cache.FullName}");
-            using var stream = cache.Open(FileMode.Create, FileAccess.Write, FileShare.None);
-            using var writer = new BinaryWriter(stream);
-            builder.Navmesh.Serialize(writer);
-        }
+        WriteCache(builder.Navmesh, cache, zone);
         customization.CustomizeMesh(builder.Navmesh, layers);
         deltaProgress += 0.01f;
         return builder.Navmesh;
+    }
+
+    // 契約：不擲例外。寫不進去（被鎖、磁碟滿、兩個客戶端同時建同一區）只記一行 Information，剛建好的網格照用；
+    // 先在記憶體序列化完、再「暫存檔→換名」寫入，目標檔不會是半截。
+    private void WriteCache(Navmesh mesh, FileInfo cache, string zone)
+    {
+        try
+        {
+            Service.Log.Debug($"Writing cache: {cache.FullName}");
+            byte[] bytes;
+            using (var ms = new MemoryStream())
+            {
+                using (var writer = new BinaryWriter(ms, System.Text.Encoding.UTF8, true))
+                    mesh.Serialize(writer);
+                bytes = ms.ToArray();
+            }
+            Dalamud.Utility.FilesystemUtil.WriteAllBytesSafe(cache.FullName, bytes);
+        }
+        catch (Exception ex)
+        {
+            // WriteAllBytesSafe 的暫存檔＝目標＋".tmp"；別的客戶端正開著時刪不掉，留給它自己換名。
+            try
+            {
+                File.Delete(cache.FullName + ".tmp");
+            }
+            catch (Exception)
+            {
+            }
+            Service.Log.Information($"[NavmeshManager] navmesh「{zone}」寫入快取失敗（{ex.GetType().Name}: {ex.Message}）：這次建好的網格照用，下次進這一區會再建一次（快取鍵 {Path.GetFileNameWithoutExtension(cache.Name)}）");
+        }
     }
 
     // 見 _taskChainLock 的說明：三個多載的讀-改-寫都必須在同一把鎖裡。
