@@ -17,6 +17,8 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
     // 反過來，bump 會讓所有使用者的每一張快取都重建，沒有內容變更不要動。
     public static readonly uint Version = 26;
 
+    private const int BrotliBufferSize = 1 << 16;
+
     // 自訂連結建出來的多邊形兩端座標。**不序列化** —— 真正的連結是直接加進 DtNavMesh 的,
     // 這個欄位只給偵錯視覺化用。
     public readonly List<(Vector3 Start, Vector3 End)> Links = [];
@@ -49,7 +51,9 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         if (customizationVersion != expectedCustomizationVersion)
             throw new Exception("Outdated customization version");
 
-        using var compressedReader = new BinaryReader(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true));
+        // BinaryReader／Writer 每個欄位都要讀寫一次底層串流，直接疊在 BrotliStream 上＝每個欄位進出解壓器一次；
+        // 中間墊一層緩衝。檔案格式不變（解壓後逐位元組相同），不必 bump Version。
+        using var compressedReader = new BinaryReader(new BufferedStream(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true), BrotliBufferSize));
         var mesh = DeserializeMesh(compressedReader);
         var volume = DeserializeVolume(compressedReader);
         return new(customizationVersion, mesh, volume);
@@ -61,7 +65,7 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         writer.Write(Version);
         writer.Write(CustomizationVersion);
 
-        using var compressedWriter = new BinaryWriter(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true));
+        using var compressedWriter = new BinaryWriter(new BufferedStream(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true), BrotliBufferSize));
         SerializeMesh(compressedWriter, Mesh);
         SerializeVolume(compressedWriter, Volume);
     }
