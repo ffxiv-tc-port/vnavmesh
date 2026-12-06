@@ -144,7 +144,7 @@ public class Config
         DrawIPCOverrideMarker(nameof(AlignCameraToMovement));
         using (ImRaii.Disabled(!AlignCameraToMovement))
         {
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderFloat("Camera height (degrees)".Loc(), ref AlignCameraHeight, -75, 75);
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
@@ -163,17 +163,17 @@ public class Config
         if (FlyPathTuning)
         {
             using var indent = ImRaii.PushIndent();
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderFloat("Pull toward the destination (heuristic weight)".Loc(), ref FlyHeuristicWeight, 1f, 3f, "%.2f");
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
             ImGuiComponents.HelpMarker("Higher = the search heads more directly for the destination and explores less, but the route may be longer. Without tuning the previous method uses 1 and the faster flying path search uses 1.1. Suggested: 1.5.".Loc());
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderFloat("Line-of-sight check range during search (yalms)".Loc(), ref FlyRaycastRange, 0f, 100f, "%.0f");
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
             ImGuiComponents.HelpMarker("How far the search may look for a straight shortcut while it runs. 0 = no limit (what is used without tuning). A long check walks every voxel on the line, which is where much of the time goes. Suggested: 25.".Loc());
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderInt("Search step limit".Loc(), ref FlyMaxSteps, 10000, 1000000);
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
@@ -191,12 +191,12 @@ public class Config
         if (FlyHighRoute)
         {
             using var indent = ImRaii.PushIndent();
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderFloat("Clearance around the flight (yalms)".Loc(), ref FlyHighRouteMargin, 2f, 30f, "%.0f");
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
             ImGuiComponents.HelpMarker("While flying level, at least this much empty space is kept above, below and to both sides. Higher = flies higher and is less likely to scrape anything, but fewer flights can use the high route. Suggested: 10.".Loc());
-            ImGui.SetNextItemWidth(200);
+            ImGui.SetNextItemWidth(UiScale.Px(200));
             ImGui.SliderFloat("Use it only if at most this much longer (%)".Loc(), ref FlyHighRouteMaxDetour, 0f, 100f, "%.0f");
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
@@ -207,7 +207,7 @@ public class Config
         if (ImGui.Checkbox("Stop pathing when stuck".Loc(), ref StopOnStuck))
             NotifyModified();
 
-        ImGui.SetNextItemWidth(200);
+        ImGui.SetNextItemWidth(UiScale.Px(200));
         ImGui.SliderInt("Max cores used during mesh build".Loc(), ref BuildMaxCores, -8, realMaxCores);
         if (ImGui.IsItemDeactivatedAfterEdit())
             NotifyModified();
@@ -238,7 +238,7 @@ public class Config
                 ImGui.SetTooltip("If enabled, the agent will attempt to re-path after being considered stuck.".Loc());
         }
 
-        ImGui.SetNextItemWidth(200);
+        ImGui.SetNextItemWidth(UiScale.Px(200));
         ImGui.SliderFloat("Randomness Multiplier".Loc(), ref RandomnessMultiplier, 0f, 1.0f, "%.2f");
         if (ImGui.IsItemDeactivatedAfterEdit())
             NotifyModified();

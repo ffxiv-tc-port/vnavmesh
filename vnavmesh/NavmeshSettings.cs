@@ -289,21 +289,21 @@ public class NavmeshSettings
 
     private void DrawConfigFloat(ref float value, float min, float max, float increment, string label, string help)
     {
-        ImGui.SetNextItemWidth(300);
+        ImGui.SetNextItemWidth(UiScale.Px(300));
         ImGui.InputFloat(L(label), ref value);
         ImGuiComponents.HelpMarker(L(help));
     }
 
     private void DrawConfigInt(ref int value, int min, int max, int increment, string label, string help)
     {
-        ImGui.SetNextItemWidth(300);
+        ImGui.SetNextItemWidth(UiScale.Px(300));
         ImGui.InputInt(L(label), ref value);
         ImGuiComponents.HelpMarker(L(help));
     }
 
     private void DrawConfigFilteringCombo(ref Filter value, string label, string help)
     {
-        ImGui.SetNextItemWidth(300);
+        ImGui.SetNextItemWidth(UiScale.Px(300));
         using var combo = ImRaii.Combo(L(label), FilterPreview(value));
         if (!combo)
         {
@@ -351,7 +351,7 @@ public class NavmeshSettings
 
     private void DrawConfigPartitioningCombo(ref RcPartition value, string label, string help)
     {
-        ImGui.SetNextItemWidth(300);
+        ImGui.SetNextItemWidth(UiScale.Px(300));
         using var combo = ImRaii.Combo(L(label), value switch
         {
             RcPartition.WATERSHED => L("Watershed"),

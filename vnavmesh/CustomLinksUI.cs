@@ -45,7 +45,7 @@ public class CustomLinksUI
         var progress = _manager.LoadTaskProgress;
         if (progress >= 0)
         {
-            ImGui.ProgressBar(progress, new Vector2(200, 0));
+            ImGui.ProgressBar(progress, new Vector2(UiScale.Px(200), 0));
             ImGui.SameLine();
             ImGui.TextUnformatted("Rebuilding...".Loc());
         }
