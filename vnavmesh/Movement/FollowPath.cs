@@ -828,11 +828,11 @@ public class FollowPath : IDisposable
         || Service.Condition[ConditionFlag.Jumping61]
         || Service.Condition[ConditionFlag.Unknown101];
 
+    // 任何執行緒可呼叫（Move／Stop／StopIfOwner 從 IPC 呼叫端進來）：只登記重設，
+    // 真正歸零在框架執行緒的 WatchForStuck 開頭（見 ProgressStallWatch.Reset）。
     private void ResetStuckWatch()
     {
         _stuckWatch.Reset();
-        _suppressedSince = null;
-        _lastSuppressedReport = DateTime.MinValue;
         Volatile.Write(ref _noProgressAnchorTs, NoProgressGauge.NotCounting);
     }
 
@@ -874,6 +874,12 @@ public class FollowPath : IDisposable
     /// </summary>
     private void WatchForStuck(PathSnapshot path, Vector3 playerPos, float tolerance)
     {
+        if (_stuckWatch.TakeResetApplied())
+        {
+            _suppressedSince = null;
+            _lastSuppressedReport = DateTime.MinValue;
+        }
+
         if (path.Count == 0)
         {
             ResetStuckWatch();
