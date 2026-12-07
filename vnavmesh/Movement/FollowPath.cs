@@ -150,6 +150,10 @@ public class FollowPath : IDisposable
     private DateTime? _suppressedSince;
     private DateTime _lastSuppressedReport = DateTime.MinValue;
 
+    // IPC Path.NoProgressMs 的發佈值（Stopwatch 時戳，NoProgressGauge.NotCounting＝不計時）：框架執行緒每幀寫、任何執行緒讀。
+    private long _noProgressAnchorTs;
+    private long _lastHeldTs; // 只有框架執行緒讀寫
+
     /// <summary>參數：終點、是否飛行、終點容許距離、原路徑的擁有者（重試沿用）。</summary>
     public event Action<Vector3, bool, float, string?>? OnStuck;
 
@@ -829,7 +833,40 @@ public class FollowPath : IDisposable
         _stuckWatch.Reset();
         _suppressedSince = null;
         _lastSuppressedReport = DateTime.MinValue;
+        Volatile.Write(ref _noProgressAnchorTs, NoProgressGauge.NotCounting);
     }
+
+    private void PauseStuckWatch()
+    {
+        _stuckWatch.Pause();
+        Volatile.Write(ref _noProgressAnchorTs, NoProgressGauge.NotCounting);
+    }
+
+    // 遊戲讓角色停著、會自己結束的狀態（詠唱、上下坐騎、被強制移動、被控制）。只用在 IPC Path.NoProgressMs，
+    // 不併進 InTransition，卡住診斷 log 的行為不變。刻意不含一般跳躍：沒法起飛時每 100 毫秒連跳，含了就永遠判不出卡住。
+    private static bool HeldInPlaceByGame =>
+        Service.Condition[ConditionFlag.Casting87]
+        || Service.Condition[ConditionFlag.Mounting]
+        || Service.Condition[ConditionFlag.Mounting71]
+        || Service.Condition[ConditionFlag.MountOrOrnamentTransition]
+        || Service.Condition[ConditionFlag.BeingMoved]
+        || Service.Condition[ConditionFlag.SufferingStatusAffliction]
+        || Service.Condition[ConditionFlag.SufferingStatusAffliction2];
+
+    /// <summary>IPC Path.NoProgressMs：路徑在跑、而且應該在動時，距上次有進展的毫秒數；其餘一律 0。任何執行緒可讀。</summary>
+    public int NoProgressMs() => NoProgressMsCore(Volatile.Read(ref _path));
+
+    /// <summary>IPC Path.NoProgressMsOwned：目前路徑的擁有者是 <paramref name="owner"/>（已正規化）才回 <see cref="NoProgressMs"/>，否則 0。</summary>
+    public int NoProgressMsFor(string? owner)
+    {
+        var path = Volatile.Read(ref _path);
+        return path.Count > 0 && NoProgressGauge.IsOwner(path.Owner, owner) ? NoProgressMsCore(path) : 0;
+    }
+
+    // 🔴 先讀路徑再讀開始時戳：Move 先寫時戳才發佈路徑，讀到新路徑就一定讀到新時戳。
+    private int NoProgressMsCore(PathSnapshot path)
+        => NoProgressGauge.ElapsedMs(System.Diagnostics.Stopwatch.GetTimestamp(), Volatile.Read(ref _noProgressAnchorTs),
+            Volatile.Read(ref _pathStartTimestamp), path.Count, System.Diagnostics.Stopwatch.Frequency);
 
     /// <summary>
     /// 路徑卡住偵測。每幀由框架執行緒呼叫（見 <see cref="Update"/>，在消耗路徑點的迴圈之後）。
@@ -850,7 +887,7 @@ public class FollowPath : IDisposable
         //     所以獨立計時、獨立記一行，把「是誰壓著」寫出來。
         if (!EffectiveMovementAllowed)
         {
-            _stuckWatch.Pause();
+            PauseStuckWatch();
             _suppressedSince ??= now;
             var suppressed = now - _suppressedSince.Value;
             if (suppressed >= SuppressedReportThreshold && now - _lastSuppressedReport >= ProgressStallWatch.ReportInterval)
@@ -865,7 +902,7 @@ public class FollowPath : IDisposable
 
         if (InputYieldActive)
         {
-            _stuckWatch.Pause();
+            PauseStuckWatch();
             return;
         }
 
@@ -874,13 +911,15 @@ public class FollowPath : IDisposable
         //     (WaitedTooLongForClientPath)，這裡不重複計時。
         if (CheckCondition(path[0].Type, out _) || InTransition)
         {
-            _stuckWatch.Pause();
+            PauseStuckWatch();
             return;
         }
 
         var head = path[0].Position;
         if (_stuckWatch.Tick(now, playerPos, head, out var noProgress, out var sameHead))
             ReportStuck(path, noProgress, sameHead, playerPos, head, tolerance);
+        Volatile.Write(ref _noProgressAnchorTs, NoProgressGauge.Anchor(_stuckWatch.NoProgressSince, now,
+            System.Diagnostics.Stopwatch.GetTimestamp(), System.Diagnostics.Stopwatch.Frequency, HeldInPlaceByGame, ref _lastHeldTs));
     }
 
     private void ReportStuck(PathSnapshot path, TimeSpan noProgress, TimeSpan sameHead, Vector3 playerPos, Vector3 head, float tolerance)

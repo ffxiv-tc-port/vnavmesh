@@ -11,6 +11,7 @@ namespace Navmesh;
 class IPCProvider : IDisposable
 {
     private List<Action> _disposeActions = new();
+    private readonly FirstCallerRegistry _noProgressCallers = new();
 
     public IPCProvider(NavmeshManager navmeshManager, FollowPath followPath, AsyncMoveRequest move, MainWindow mainWindow, DTRProvider dtr)
     {
@@ -111,6 +112,21 @@ class IPCProvider : IDisposable
         // 回 true＝停掉了這個擁有者的路徑、或撤掉／取消了它排隊或算路中的請求；別人的、沒有擁有者的一律不碰。
         RegisterFunc("Path.StopIfOwner", (string owner) => move.StopIfOwner(owner));
 
+        // -- 「路徑多久沒有進展」（唯讀，給消費端判斷卡住；vnavmesh 自己不因此停或重算）-------------
+        // 契約：int 毫秒；沒有路徑、處在可以不動的狀態（見 FollowPath.WatchForStuck 與 HeldInPlaceByGame）、非擁有者一律 0。
+        // 🔴 跨插件契約：要改形狀就換新名字，不要同名改型別。舊版 vnavmesh 沒有這兩支 ⇒ 呼叫端要接住 IpcNotReadyError 當 0。
+        RegisterFunc("Path.NoProgressMs", () =>
+        {
+            NoteNoProgressCaller("Path.NoProgressMs", null);
+            return followPath.NoProgressMs();
+        });
+        RegisterFunc("Path.NoProgressMsOwned", (string owner) =>
+        {
+            var o = AsyncMoveRequest.NormalizeOwner(owner);
+            NoteNoProgressCaller("Path.NoProgressMsOwned", o);
+            return followPath.NoProgressMsFor(o);
+        });
+
         RegisterFunc("Window.IsOpen", () => mainWindow.IsOpen);
         RegisterAction("Window.SetOpen", (bool v) => mainWindow.IsOpen = v);
 
@@ -124,6 +140,24 @@ class IPCProvider : IDisposable
             a();
         // 端點都拆掉了，留著的租約沒有任何人能再放開它 —— 一起丟掉並寫一行 log。
         MovementLeases.ReleaseAll("vnavmesh 正在卸載");
+    }
+
+    // 每個插件第一次用這兩支時記一行 Information（誰在用）。診斷失敗不能影響回傳值。
+    private void NoteNoProgressCaller(string endpoint, string? owner)
+    {
+        try
+        {
+            if (!_noProgressCallers.ShouldIdentify(owner, Environment.TickCount64))
+                return;
+            var (plugin, asm) = StopLog.IdentifyCaller();
+            if (!_noProgressCallers.FirstUse(endpoint, plugin))
+                return;
+            Service.Log.Information($"[IPC] 插件 {plugin} 開始使用 vnavmesh.{endpoint}（組件={asm}，擁有者={owner ?? "-"}）。每個插件只記這一次。");
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Debug($"[IPC] {endpoint} 呼叫端診斷失敗：{ex.Message}");
+        }
     }
 
     private void RegisterFunc<TRet>(string name, Func<TRet> func)

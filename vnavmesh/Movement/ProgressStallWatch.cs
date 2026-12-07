@@ -23,6 +23,9 @@ internal sealed class ProgressStallWatch
     private Vector3 _head;
     private DateTime _lastReport = DateTime.MinValue;
 
+    /// <summary>目前錨點的起算時間；null＝沒在累計（剛 Pause／Reset、還沒 Tick）。唯讀，只給框架執行緒讀。</summary>
+    public DateTime? NoProgressSince => _noProgressSince;
+
     /// <summary>角色本來就不該動的狀態：停止累計，但保留回報節流。</summary>
     public void Pause()
     {
