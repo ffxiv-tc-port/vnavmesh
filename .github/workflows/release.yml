@@ -3,21 +3,24 @@ name: Release
 on:
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: Get version from tag
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}" -replace '^v'
+          $ver = $env:GITHUB_REF_NAME -replace '^v'
           "version=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Set up .NET
@@ -43,7 +46,7 @@ jobs:
         run: dotnet restore vnavmesh/vnavmesh.csproj
 
       - name: Build Project
-        run: dotnet build --configuration Release vnavmesh/vnavmesh.csproj -p:DalamudLibPath="$env:RUNNER_TEMP\dalamud-pinned\" -p:Version=${{ env.version }} -p:AssemblyVersion=${{ env.version }} -p:FileVersion=${{ env.version }}
+        run: dotnet build --configuration Release vnavmesh/vnavmesh.csproj -p:DalamudLibPath="$env:RUNNER_TEMP\dalamud-pinned\" -p:Version=$env:version -p:AssemblyVersion=$env:version -p:FileVersion=$env:version
 
       - name: write version into manifest
         shell: pwsh
@@ -51,7 +54,7 @@ jobs:
           # 原 jq 是 `.AssemblyVersion = $v`；源碼裡那份 manifest 沒有這個鍵，所以要用 Add-Member 而不是屬性賦值。
           $path = './vnavmesh/vnavmesh.json'
           $json = Get-Content -Raw -Path $path | ConvertFrom-Json
-          $json | Add-Member -NotePropertyName AssemblyVersion -NotePropertyValue "${{ env.version }}" -Force
+          $json | Add-Member -NotePropertyName AssemblyVersion -NotePropertyValue "$env:version" -Force
           $json | ConvertTo-Json -Depth 10 | Set-Content -Path $path -Encoding utf8NoBOM
 
       - name: Zip artifact
