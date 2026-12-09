@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
 using System;
 using System.Collections.Generic;
@@ -26,7 +27,8 @@ public class CustomLinksUI
     {
         MergeTrackerIntoCatalog();
 
-        ImGui.TextWrapped("Custom navmesh links added per territory (e.g. cosmoliner shortcuts). Unchecked links are skipped the next time that territory's navmesh is built; a territory's links appear in this list after its navmesh has been built at least once.".Loc());
+        ImGui.TextUnformatted("Custom links".Loc());
+        ImGuiComponents.HelpMarker("Custom navmesh links added per territory (e.g. cosmoliner shortcuts). Unchecked links are skipped the next time that territory's navmesh is built; a territory's links appear in this list after its navmesh has been built at least once.".Loc());
         ImGui.Spacing();
 
         if (CosmicProgress.DevGrade > 0)
