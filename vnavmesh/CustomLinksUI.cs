@@ -123,7 +123,7 @@ public class CustomLinksUI
                 using (ImRaii.PushFont(UiBuilder.IconFont))
                     ImGui.TextColored(ColorWarn, FontAwesomeIcon.ExclamationTriangle.ToIconString());
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("This link failed the endpoint precheck on the last build (terrain likely not constructed yet on this server) - consider disabling it.\nReason: ??".Loc(rec.LastReason));
+                    WrappedTooltip("This link failed the endpoint precheck on the last build (terrain likely not constructed yet on this server) - consider disabling it.\nReason: ??".Loc(rec.LastReason));
                 break;
             case (int)CustomLinkResult.DisabledByUser:
                 ImGui.TextColored(ColorMuted, "Last build: disabled by user".Loc());
@@ -131,13 +131,13 @@ public class CustomLinksUI
             case (int)CustomLinkResult.SkippedDevGrade:
                 ImGui.TextColored(ColorMuted, "Last build: construction stage not reached, skipped".Loc());
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("This route has not been unlocked yet at the server's current construction stage.\nReason: ??".Loc(rec.LastReason));
+                    WrappedTooltip("This route has not been unlocked yet at the server's current construction stage.\nReason: ??".Loc(rec.LastReason));
                 break;
             case (int)CustomLinkResult.SkippedNoModel:
                 // 這一列必須存在：被場景偵測擋掉的捷徑若完全不顯示，在列表上會像「從沒發生過」。
                 ImGui.TextColored(ColorMuted, "Last build: cosmoliner model not present, skipped".Loc());
                 if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip("The collision model for this route's cosmoliner was not found in the currently loaded scene, so the route is treated as not yet in service.\nReason: ??".Loc(rec.LastReason));
+                    WrappedTooltip("The collision model for this route's cosmoliner was not found in the currently loaded scene, so the route is treated as not yet in service.\nReason: ??".Loc(rec.LastReason));
                 break;
             default:
                 ImGui.TextColored(ColorMuted, "No build record yet".Loc());
@@ -195,4 +195,14 @@ public class CustomLinksUI
     }
 
     private static string FormatPoint(Vector3 p) => FormattableString.Invariant($"({p.X:f0}, {p.Y:f0}, {p.Z:f0})");
+
+    // ImGui.SetTooltip 不換行；長說明依字級在 35 個字高處換行。推彈無條件成對（1.88 的 BeginTooltip 沒有回傳值）。
+    private static void WrappedTooltip(string text)
+    {
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
+        ImGui.TextUnformatted(text);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
+    }
 }
