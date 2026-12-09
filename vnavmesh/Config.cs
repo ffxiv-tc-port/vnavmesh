@@ -223,19 +223,19 @@ public class Config
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("The minimum speed, in yalms per second, the object must maintain to avoid being considered stuck.".Loc());
+                CustomLinksUI.WrappedTooltip("The minimum speed, in yalms per second, the object must maintain to avoid being considered stuck.".Loc());
             ImGuiComponents.HelpMarker("Speed below which you count as stuck, in yalms per second. Default 3 (about half of normal running speed). Values below ~0.5 mean the character has to be completely frozen before this triggers.".Loc());
 
             ImGui.SliderInt("Stuck timeout (ms)".Loc(), ref StuckTimeoutMs, 100, 10_000);
             if (ImGui.IsItemDeactivatedAfterEdit())
                 NotifyModified();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("How long you can remain under the stuck threshold before stopping.".Loc());
+                CustomLinksUI.WrappedTooltip("How long you can remain under the stuck threshold before stopping.".Loc());
 
             if (ImGui.Checkbox("Retry pathing after stop".Loc(), ref RetryOnStuck))
                 NotifyModified();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("If enabled, the agent will attempt to re-path after being considered stuck.".Loc());
+                CustomLinksUI.WrappedTooltip("If enabled, the agent will attempt to re-path after being considered stuck.".Loc());
         }
 
         ImGui.SetNextItemWidth(UiScale.Px(200));

@@ -197,7 +197,7 @@ public class CustomLinksUI
     private static string FormatPoint(Vector3 p) => FormattableString.Invariant($"({p.X:f0}, {p.Y:f0}, {p.Z:f0})");
 
     // ImGui.SetTooltip 不換行；長說明依字級在 35 個字高處換行。推彈無條件成對（1.88 的 BeginTooltip 沒有回傳值）。
-    private static void WrappedTooltip(string text)
+    internal static void WrappedTooltip(string text)
     {
         ImGui.BeginTooltip();
         ImGui.PushTextWrapPos(ImGui.GetFontSize() * 35f);
