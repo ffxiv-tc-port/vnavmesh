@@ -154,53 +154,56 @@ public class Config
         if (ImGui.Checkbox("Find shorter ground paths".Loc(), ref ShortenPaths))
             NotifyModified();
         ImGuiComponents.HelpMarker("Ground paths are also searched with two more accurate methods, and the shortest valid result is used. The chosen route is never longer than the previous method's, at the cost of a little extra computation per search. When the destination cannot be reached, the path heads for the closest reachable point right away instead of searching the whole area first. Turn this off to use only the previous method. Flying paths are not affected.".Loc());
-        if (ImGui.Checkbox("Faster flying path search".Loc(), ref FastFlyPaths))
-            NotifyModified();
-        ImGuiComponents.HelpMarker("Flying paths are searched with a faster method: line-of-sight checks are deferred until they are needed, and the search is steered more directly toward the destination. Long flights that used to take several seconds to plan usually take well under a second now; the route may be slightly longer (usually under 1%, at most a few percent). When the destination is sealed off, the path still ends at the closest point found, after the same number of search steps as before but in less time. Turn this off to use only the previous method. Ground paths are not affected.".Loc());
-        if (ImGui.Checkbox("Tune flying path search".Loc(), ref FlyPathTuning))
-            NotifyModified();
-        ImGuiComponents.HelpMarker("Uses the three values below for flying path searches (from a community fork). On large maps a flight that took seconds to plan usually takes a fraction of that, and a destination that cannot be reached is given up on after about a quarter of a second instead of about four; the route is usually 2-3% longer, occasionally up to about a fifth. Meant to be used with faster flying path search on: with the previous method the route can now and then cut through the edge of a rock, which that method already does occasionally. Off = the search is unchanged and the values below are ignored. Ground paths are not affected.".Loc());
-        if (FlyPathTuning)
+        if (ImGui.CollapsingHeader("Flying pathfinding (advanced)###vnavFlyAdvanced".Loc()))
         {
-            using var indent = ImRaii.PushIndent();
-            ImGui.SetNextItemWidth(UiScale.Px(200));
-            ImGui.SliderFloat("Pull toward the destination (heuristic weight)".Loc(), ref FlyHeuristicWeight, 1f, 3f, "%.2f");
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            if (ImGui.Checkbox("Faster flying path search".Loc(), ref FastFlyPaths))
                 NotifyModified();
-            ImGuiComponents.HelpMarker("Higher = the search heads more directly for the destination and explores less, but the route may be longer. Without tuning the previous method uses 1 and the faster flying path search uses 1.1. Suggested: 1.5.".Loc());
-            ImGui.SetNextItemWidth(UiScale.Px(200));
-            ImGui.SliderFloat("Line-of-sight check range during search (yalms)".Loc(), ref FlyRaycastRange, 0f, 100f, "%.0f");
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            ImGuiComponents.HelpMarker("Flying paths are searched with a faster method: line-of-sight checks are deferred until they are needed, and the search is steered more directly toward the destination. Long flights that used to take several seconds to plan usually take well under a second now; the route may be slightly longer (usually under 1%, at most a few percent). When the destination is sealed off, the path still ends at the closest point found, after the same number of search steps as before but in less time. Turn this off to use only the previous method. Ground paths are not affected.".Loc());
+            if (ImGui.Checkbox("Tune flying path search".Loc(), ref FlyPathTuning))
                 NotifyModified();
-            ImGuiComponents.HelpMarker("How far the search may look for a straight shortcut while it runs. 0 = no limit (what is used without tuning). A long check walks every voxel on the line, which is where much of the time goes. Suggested: 25.".Loc());
-            ImGui.SetNextItemWidth(UiScale.Px(200));
-            ImGui.SliderInt("Search step limit".Loc(), ref FlyMaxSteps, 10000, 1000000);
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            ImGuiComponents.HelpMarker("Uses the three values below for flying path searches (from a community fork). On large maps a flight that took seconds to plan usually takes a fraction of that, and a destination that cannot be reached is given up on after about a quarter of a second instead of about four; the route is usually 2-3% longer, occasionally up to about a fifth. Meant to be used with faster flying path search on: with the previous method the route can now and then cut through the edge of a rock, which that method already does occasionally. Off = the search is unchanged and the values below are ignored. Ground paths are not affected.".Loc());
+            if (FlyPathTuning)
+            {
+                using var indent = ImRaii.PushIndent();
+                ImGui.SetNextItemWidth(UiScale.Px(200));
+                ImGui.SliderFloat("Pull toward the destination (heuristic weight)".Loc(), ref FlyHeuristicWeight, 1f, 3f, "%.2f");
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    NotifyModified();
+                ImGuiComponents.HelpMarker("Higher = the search heads more directly for the destination and explores less, but the route may be longer. Without tuning the previous method uses 1 and the faster flying path search uses 1.1. Suggested: 1.5.".Loc());
+                ImGui.SetNextItemWidth(UiScale.Px(200));
+                ImGui.SliderFloat("Line-of-sight check range during search (yalms)".Loc(), ref FlyRaycastRange, 0f, 100f, "%.0f");
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    NotifyModified();
+                ImGuiComponents.HelpMarker("How far the search may look for a straight shortcut while it runs. 0 = no limit (what is used without tuning). A long check walks every voxel on the line, which is where much of the time goes. Suggested: 25.".Loc());
+                ImGui.SetNextItemWidth(UiScale.Px(200));
+                ImGui.SliderInt("Search step limit".Loc(), ref FlyMaxSteps, 10000, 1000000);
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    NotifyModified();
+                ImGuiComponents.HelpMarker("How many steps the search may take before it stops at the closest point found. 1000000 = what is used without tuning. A destination that cannot be reached at all always runs to this limit. Suggested: 200000.".Loc());
+            }
+            if (ImGui.Checkbox("Straighten flying paths".Loc(), ref FlyStringPull))
                 NotifyModified();
-            ImGuiComponents.HelpMarker("How many steps the search may take before it stops at the closest point found. 1000000 = what is used without tuning. A destination that cannot be reached at all always runs to this limit. Suggested: 200000.".Loc());
-        }
-        if (ImGui.Checkbox("Straighten flying paths".Loc(), ref FlyStringPull))
-            NotifyModified();
-        ImGuiComponents.HelpMarker("After a flying path is found, waypoints that can be skipped are removed: from each point the route goes straight to the farthest later point that is in clear line of sight (checked against the same flight map the search uses), stopping at the first point that is blocked. Points are only removed, so the route never gets longer, and the start, the end and whether the destination is reached stay the same. In tests on real maps paths usually lost about one point in eight and were up to about 1% shorter; with flying path search tuning on, paths had less than half as many points and were usually 1-2% shorter, occasionally up to about 14%. The extra planning time is about a millisecond at most. The climb-first high route is already straight and is not changed. Off = unchanged. Ground paths are not affected.".Loc());
-        if (ImGui.Checkbox("When a flight cannot reach the destination, follow the walking route".Loc(), ref FlyMeshFallback))
-            NotifyModified();
-        ImGuiComponents.HelpMarker("When a flying path search stops short of the destination (for example flying out of an underground area whose exit leads away from the destination), the walking navmesh is asked for a route and the flight follows it, low along the ground, one short search per leg. If that route cannot be followed either, the path is the same as with this off: it stops at the closest point found. Only runs after the flying search has already failed, and usually costs under a tenth of a second more in that case (rarely close to a second). Each use writes one line to the log. Off = unchanged.".Loc());
-        if (ImGui.Checkbox("When the sky above is clear, climb first and fly over obstacles".Loc(), ref FlyHighRoute))
-            NotifyModified();
-        ImGuiComponents.HelpMarker("Flights first climb (at most 45 degrees) to a height that clears everything along the way, fly straight across in the air, and descend near the destination, keeping well away from trees, rocks and walls. The usual search is used instead when something is directly above the start or the destination (under a tree, a roof, inside a cave, or at the map's height limit), while diving, when the distance is too short to climb and come back down, or when this route would be too much longer than the usual one. Each use writes one line to the log. Off = unchanged.".Loc());
-        if (FlyHighRoute)
-        {
-            using var indent = ImRaii.PushIndent();
-            ImGui.SetNextItemWidth(UiScale.Px(200));
-            ImGui.SliderFloat("Clearance around the flight (yalms)".Loc(), ref FlyHighRouteMargin, 2f, 30f, "%.0f");
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            ImGuiComponents.HelpMarker("After a flying path is found, waypoints that can be skipped are removed: from each point the route goes straight to the farthest later point that is in clear line of sight (checked against the same flight map the search uses), stopping at the first point that is blocked. Points are only removed, so the route never gets longer, and the start, the end and whether the destination is reached stay the same. In tests on real maps paths usually lost about one point in eight and were up to about 1% shorter; with flying path search tuning on, paths had less than half as many points and were usually 1-2% shorter, occasionally up to about 14%. The extra planning time is about a millisecond at most. The climb-first high route is already straight and is not changed. Off = unchanged. Ground paths are not affected.".Loc());
+            if (ImGui.Checkbox("When a flight cannot reach the destination, follow the walking route".Loc(), ref FlyMeshFallback))
                 NotifyModified();
-            ImGuiComponents.HelpMarker("While flying level, at least this much empty space is kept above, below and to both sides. Higher = flies higher and is less likely to scrape anything, but fewer flights can use the high route. Suggested: 10.".Loc());
-            ImGui.SetNextItemWidth(UiScale.Px(200));
-            ImGui.SliderFloat("Use it only if at most this much longer (%)".Loc(), ref FlyHighRouteMaxDetour, 0f, 100f, "%.0f");
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            ImGuiComponents.HelpMarker("When a flying path search stops short of the destination (for example flying out of an underground area whose exit leads away from the destination), the walking navmesh is asked for a route and the flight follows it, low along the ground, one short search per leg. If that route cannot be followed either, the path is the same as with this off: it stops at the closest point found. Only runs after the flying search has already failed, and usually costs under a tenth of a second more in that case (rarely close to a second). Each use writes one line to the log. Off = unchanged.".Loc());
+            if (ImGui.Checkbox("When the sky above is clear, climb first and fly over obstacles".Loc(), ref FlyHighRoute))
                 NotifyModified();
-            ImGuiComponents.HelpMarker("The high route is not used when it is more than this much longer than the usual route. When it is within this much of the straight-line distance it is used right away without running the usual search (so it cannot be more than this much longer than the usual route either). Suggested: 25.".Loc());
+            ImGuiComponents.HelpMarker("Flights first climb (at most 45 degrees) to a height that clears everything along the way, fly straight across in the air, and descend near the destination, keeping well away from trees, rocks and walls. The usual search is used instead when something is directly above the start or the destination (under a tree, a roof, inside a cave, or at the map's height limit), while diving, when the distance is too short to climb and come back down, or when this route would be too much longer than the usual one. Each use writes one line to the log. Off = unchanged.".Loc());
+            if (FlyHighRoute)
+            {
+                using var indent = ImRaii.PushIndent();
+                ImGui.SetNextItemWidth(UiScale.Px(200));
+                ImGui.SliderFloat("Clearance around the flight (yalms)".Loc(), ref FlyHighRouteMargin, 2f, 30f, "%.0f");
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    NotifyModified();
+                ImGuiComponents.HelpMarker("While flying level, at least this much empty space is kept above, below and to both sides. Higher = flies higher and is less likely to scrape anything, but fewer flights can use the high route. Suggested: 10.".Loc());
+                ImGui.SetNextItemWidth(UiScale.Px(200));
+                ImGui.SliderFloat("Use it only if at most this much longer (%)".Loc(), ref FlyHighRouteMaxDetour, 0f, 100f, "%.0f");
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                    NotifyModified();
+                ImGuiComponents.HelpMarker("The high route is not used when it is more than this much longer than the usual route. When it is within this much of the straight-line distance it is used right away without running the usual search (so it cannot be more than this much longer than the usual route either). Suggested: 25.".Loc());
+            }
         }
         if (ImGui.Checkbox("Cancel current path on player movement input".Loc(), ref CancelMoveOnUserInput))
             NotifyModified();
