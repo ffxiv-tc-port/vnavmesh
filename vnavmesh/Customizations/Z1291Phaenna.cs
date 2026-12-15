@@ -10,7 +10,8 @@ namespace Navmesh.Customizations;
 [CustomizationTerritory(1291)]
 internal class Z1291Phaenna : NavmeshCustomization
 {
-    public override int Version => 3;
+    // TerritoryType 1291＝行星法恩娜（Phaenna；渴望灣是 1237），台服已上線，這個類別在台服會執行。
+    public override int Version => 5;
 
     public override void CustomizeScene(SceneExtractor scene)
     {
@@ -31,7 +32,7 @@ internal class Z1291Phaenna : NavmeshCustomization
                 foreach (ref var vert in CollectionsMarshal.AsSpan(box.Vertices))
                 {
                     vert *= new Vector3(1.5f, 3.75f, 1.5f);
-                    vert += new Vector3(4.5f, 6.25f, 0.5f);
+                    vert += new Vector3(4.5f, 6.25f, -1);
                 }
                 cl.Parts.Add(box);
             }
@@ -47,17 +48,24 @@ internal class Z1291Phaenna : NavmeshCustomization
             }
             rock.Parts.Add(p);
         }
+
+        // 石頭碰撞垂直拉高一倍，讓網格不在它頂上長出可走面（寫法同 Z0132NewGridania）。
+        if (scene.Meshes.TryGetValue("bg/ffxiv/cos_c1/hou/c1w2/collision/c1w2_t0_roc32.pcb", out var rock2))
+        {
+            foreach (var inst in rock2.Instances)
+                inst.WorldTransform.M22 *= 2;
+        }
     }
 
     const float pi = MathF.PI;
     const float hpi = pi / 2;
 
-    public override void CustomizeMesh(DtNavMesh mesh, List<uint> festivalLayers)
+    public override void CustomizeMesh(Navmesh mesh, List<uint> festivalLayers)
     {
         (Vector3 DepartPoint, Vector3 ArrivePoint) getPoints(Vector3 worldPos, Vector3 rotation)
         {
             var q = Quaternion.CreateFromYawPitchRoll(rotation.Y, rotation.X, rotation.Z);
-            var adjD = Vector3.Transform(new(4.5f, 2.5f, 2.3f), q);
+            var adjD = Vector3.Transform(new(4.5f, 2.5f, 1.8f), q);
             var adjA = Vector3.Transform(new(-4.5f, 2.7f, 1.8f), q);
             return (adjD + worldPos, adjA + worldPos);
         }
@@ -73,8 +81,17 @@ internal class Z1291Phaenna : NavmeshCustomization
 
         var festivalVersion = festivalLayers.FirstOrDefault() >> 16;
 
+        // 本區（行星法恩娜/Phaenna，1291）沿用上游原本的寫法：把 festivalLayers 的原始 subid 當版本號分級開關
+        // （「< 門檻」的遞增區間）。它假設台服的 festival subid 進度節奏跟國際服一致，
+        // 這個假設尚未在台服驗證過。
+        // ⚠️ 刻意不硬套 DevGrade：那只會是憑空編造門檻值，比維持現狀更危險。
+        Service.Log.Information($"[Z1291Phaenna] festival 層狀態：{(festivalLayers.Count == 0 ? "（無）" : string.Join("、", festivalLayers.Select(l => $"id={l & 0xFFFF} subid={l >> 16}")))}；DevGrade={CosmicProgress.DevGrade}（第 {CosmicProgress.CurrentPhase} 期，僅供對照——本區目前門檻用的是 festival subid，不是這個值）。");
+
         if (festivalVersion < 0x06)
+        {
+            Service.Log.Warning($"[Z1291Phaenna] festival subid={festivalVersion:X} 未達門檻 0x06，略過 base/inner ring liners 全部自訂捷徑。若此區地形實際已建好，代表版本號門檻已過期，需要重新核對。");
             return;
+        }
 
         #region base liners
         // base <-> N
@@ -123,7 +140,10 @@ internal class Z1291Phaenna : NavmeshCustomization
         #endregion
 
         if (festivalVersion < 0x0F)
+        {
+            Service.Log.Warning($"[Z1291Phaenna] festival subid={festivalVersion:X} 未達門檻 0x0F，略過 peninsula/scoresheen sands 自訂捷徑。");
             return;
+        }
 
         #region peninsula
         // soda-lime float <-> peninsula E
@@ -172,7 +192,10 @@ internal class Z1291Phaenna : NavmeshCustomization
         #endregion
 
         if (festivalVersion < 0x14)
+        {
+            Service.Log.Warning($"[Z1291Phaenna] festival subid={festivalVersion:X} 未達門檻 0x14，略過 pools 自訂捷徑。");
             return;
+        }
 
         #region pools
         // soda-lime float <-> pools E
@@ -189,7 +212,10 @@ internal class Z1291Phaenna : NavmeshCustomization
         #endregion
 
         if (festivalVersion < 0x25)
+        {
+            Service.Log.Warning($"[Z1291Phaenna] festival subid={festivalVersion:X} 未達門檻 0x25，略過西南區自訂捷徑。");
             return;
+        }
 
         #region southwestern penis
         addCosmoliner(new(-580, 24.5f, 74), new(pi, 0, -pi), new(-363.473f, 11, 375.304f), new(0, 0.524f, 0));

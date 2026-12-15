@@ -1,8 +1,10 @@
 ﻿using DotRecast.Detour;
 using Navmesh.NavVolume;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Numerics;
 
 namespace Navmesh;
@@ -11,33 +13,74 @@ namespace Navmesh;
 public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume)
 {
     public static readonly uint Magic = 0x444D564E; // 'NVMD'
-    public static readonly uint Version = 22;
-    public const int OffMeshEndpoint = 5;
+    // 網格內容有變更就要 bump：不 bump 的話既有使用者一直吃舊快取、修正等於沒發生。
+    // 反過來，bump 會讓所有使用者的每一張快取都重建，沒有內容變更不要動。
+    // 27：檔頭在自訂化版本之後多一格遊戲版本字串（見 Deserialize）。
+    public static readonly uint Version = 27;
 
-    // throws an exception on failure
-    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion)
+    private const int BrotliBufferSize = 1 << 16;
+
+    // 自訂連結建出來的多邊形兩端座標。**不序列化** —— 真正的連結是直接加進 DtNavMesh 的,
+    // 這個欄位只給偵錯視覺化用。
+    public readonly List<(Vector3 Start, Vector3 End)> Links = [];
+
+    // 自訂連結多邊形的 area id。用位元旗標而不是單一數值,是為了讓「這條連結是什麼種類」與
+    // 「這是不是終點」可以同時表達 —— FollowPath 要靠 Endpoint 位判斷該不該停下來等纜車。
+    // ⚠️ 有 None = 0,所以 default(AreaId) 落在合法值上(不是「沒有零值的列舉」那個坑)。
+    [Flags]
+    public enum AreaId
+    {
+        None = 0,
+        Warp = 0x01,        // 直接傳送(以太之光之類),目前沒有實作
+        ClientPath = 0x02,  // 走進觸發區之後由客戶端播的固定路徑(宇宙快線、部分副本轉場)
+        Shortcut = 0x04,    // 一般走路速度的捷徑,只是整條路比較短(跳下平台、穿過 recast 認為太窄的縫)
+
+        Endpoint = 0x10,    // 終點側要標起來,供 FollowPath 的邏輯與尋路啟發式使用
+        ClientPathEnd = ClientPath | Endpoint,
+
+        Default = 0x3F
+    }
+
+    // throws an exception on failure；不比對遊戲版本（離線工具用）。
+    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion) => Deserialize(reader, expectedCustomizationVersion, null);
+
+    // 契約：expectedGameVersion 為 null 或空字串＝不比對遊戲版本（取不到版本時的退路，等同加這一格之前的行為）。
+    // 版本不同就擲，呼叫端退回從頭建置：改版可能改到既有區域的碰撞，而快取鍵裡沒有遊戲版本。
+    public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion, string? expectedGameVersion)
     {
         var magic = reader.ReadUInt32();
         var version = reader.ReadUInt32();
-        if (magic != Magic || version != Version)
-            throw new Exception("Incorrect header");
+        // 兩種拒絕分開寫：格式版本不同是 bump 後每張快取各重建一次的正常遷移，魔術字不對才是壞檔。
+        // 訊息原樣進「快取無法使用」那行，要讓人分得出是哪一種。
+        if (magic != Magic)
+            throw new Exception("檔頭不是導航網格快取（檔案損毀）");
+        if (version != Version)
+            throw new Exception($"快取格式版本 {version}，目前 {Version}：插件更新改了格式，這一區重建一次並寫回新格式");
         var customizationVersion = reader.ReadInt32();
         if (customizationVersion != expectedCustomizationVersion)
             throw new Exception("Outdated customization version");
+        var gameVersion = reader.ReadString();
+        if (!string.IsNullOrEmpty(expectedGameVersion) && gameVersion != expectedGameVersion)
+            throw new Exception($"遊戲版本不同（快取 {gameVersion}；目前 {expectedGameVersion}）");
 
-        using var compressedReader = new BinaryReader(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true));
+        // BinaryReader／Writer 每個欄位都要讀寫一次底層串流，直接疊在 BrotliStream 上＝每個欄位進出解壓器一次；
+        // 中間墊一層緩衝。檔案格式不變（解壓後逐位元組相同），不必 bump Version。
+        using var compressedReader = new BinaryReader(new BufferedStream(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true), BrotliBufferSize));
         var mesh = DeserializeMesh(compressedReader);
         var volume = DeserializeVolume(compressedReader);
         return new(customizationVersion, mesh, volume);
     }
 
-    public void Serialize(BinaryWriter writer)
+    public void Serialize(BinaryWriter writer) => SerializeWithGameVersion(writer, "");
+
+    public void SerializeWithGameVersion(BinaryWriter writer, string gameVersion)
     {
         writer.Write(Magic);
         writer.Write(Version);
         writer.Write(CustomizationVersion);
+        writer.Write(gameVersion);
 
-        using var compressedWriter = new BinaryWriter(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true));
+        using var compressedWriter = new BinaryWriter(new BufferedStream(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true), BrotliBufferSize));
         SerializeMesh(compressedWriter, Mesh);
         SerializeVolume(compressedWriter, Volume);
     }
@@ -263,7 +306,13 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
             l = reader.ReadInt32();
         var (min, max) = DeserializeBounds(reader);
         var volume = new VoxelMap(min, max, tilesPerLevel);
-        DeserializeVolumeTile(reader, volume.RootTile);
+        var scratch = new ushort[volume.Levels.Max(l => l.NumCellsTotal)];
+        var root = volume.RootTile;
+        var rootCells = scratch.AsSpan(0, root.NumCells);
+        DeserializeVolumeCells(reader, rootCells);
+        for (int i = 0; i < rootCells.Length; ++i)
+            root.SetCell(i, rootCells[i]);
+        DeserializeVolumeSubtiles(reader, root, scratch);
         return volume;
     }
 
@@ -283,25 +332,33 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         SerializeVolumeTile(writer, volume.RootTile);
     }
 
-    private static unsafe void DeserializeVolumeTile(BinaryReader reader, VoxelMap.Tile tile)
+    // 與 SerializeVolumeTile 的 RLE 對稱：0 與 0xFFFF 後面跟一個「再重複幾格」。
+    private static void DeserializeVolumeCells(BinaryReader reader, Span<ushort> cells)
     {
-        for (int i = 0; i < tile.Contents.Length; ++i)
+        for (int i = 0; i < cells.Length; ++i)
         {
-            var v = tile.Contents[i] = reader.ReadUInt16();
+            var v = cells[i] = reader.ReadUInt16();
             if (v == 0 || v == ushort.MaxValue)
             {
                 var run = reader.ReadUInt16();
                 while (run-- != 0)
-                    tile.Contents[++i] = v;
+                    cells[++i] = v;
             }
         }
+    }
 
+    // scratch 在每個子 tile 建好（格子已複製或壓成位元集）之後才被下一層重用。
+    private static void DeserializeVolumeSubtiles(BinaryReader reader, VoxelMap.Tile tile, ushort[] scratch)
+    {
         var numSubtiles = reader.ReadInt32();
         for (int i = 0; i < numSubtiles; ++i)
         {
             var subBounds = DeserializeBounds(reader);
-            var subTile = new VoxelMap.Tile(tile.Owner, subBounds.min, subBounds.max, tile.Level + 1);
-            DeserializeVolumeTile(reader, subTile);
+            var level = tile.Level + 1;
+            var cells = scratch.AsSpan(0, tile.Owner.Levels[level].NumCellsTotal);
+            DeserializeVolumeCells(reader, cells);
+            var subTile = new VoxelMap.Tile(tile.Owner, subBounds.min, subBounds.max, level, cells);
+            DeserializeVolumeSubtiles(reader, subTile, scratch);
             tile.Subdivision.Add(subTile);
         }
     }
@@ -309,14 +366,15 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
     private static unsafe void SerializeVolumeTile(BinaryWriter writer, VoxelMap.Tile tile)
     {
         // use simple run-length encoding for fully empty / fully solid tiles
-        for (int i = 0; i < tile.Contents.Length; ++i)
+        var numCells = tile.NumCells;
+        for (int i = 0; i < numCells; ++i)
         {
-            var v = tile.Contents[i];
+            var v = tile.GetCell(i);
             writer.Write(v);
             if (v == 0 || v == ushort.MaxValue)
             {
                 ushort run = 0;
-                while (i + 1 < tile.Contents.Length && tile.Contents[i + 1] == v)
+                while (i + 1 < numCells && tile.GetCell(i + 1) == v)
                 {
                     ++run;
                     ++i;
