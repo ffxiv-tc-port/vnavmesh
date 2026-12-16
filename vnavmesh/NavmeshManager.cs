@@ -426,25 +426,14 @@ public sealed class NavmeshManager : IDisposable
     //    順序換了但型別不相容(float vs CancellationToken),舊的位置引數呼叫會編譯失敗而不是靜默錯位。
     public Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
     {
-        var meshCTS = Volatile.Read(ref _currentCTS);
-        if (meshCTS == null)
-            throw new Exception($"Can't initiate query - navmesh is not loaded");
-
-        // 工作可以被三種來源取消：網格被卸掉(_currentCTS)、外掛端要求取消全部尋路
-        // (_pathfindCTS，走 CancelAllPathfinds)、呼叫端自己的 token(externalCancel)。
-        // _pathfindCTS 同樣只讀一次：CancelAllPathfinds 會用 Interlocked.Exchange 換掉它，
-        // 讀兩次有可能一次拿到舊的、一次拿到新的。
-        var pathfindCTS = Volatile.Read(ref _pathfindCTS);
-        var combined = CancellationTokenSource.CreateLinkedTokenSource(meshCTS.Token, pathfindCTS.Token, externalCancel);
-        Interlocked.Increment(ref _numActivePathfinds);
-        var task = ExecuteWhenIdle(async cancel =>
+        return RunPathfind(async cancel =>
         {
             Log($"Kicking off pathfind from {from} to {to}");
             // 這裡（第一個 await 之前）還在框架執行緒上：遊戲狀態在這裡讀好再帶進尋路。
             var diving = flying && Service.Condition[ConditionFlag.Diving];
             var path = await Task.Run(() =>
             {
-                combined.Token.ThrowIfCancellationRequested();
+                cancel.ThrowIfCancellationRequested();
                 // 🔴 這一段跑在執行緒池上，而 ClearState 跑在框架執行緒 —— 所以只讀一次。
                 //    分兩次讀（檢查一次、使用一次）時，中間被清掉就會擲 NullReferenceException，
                 //    把下面那句寫給呼叫端看的說明蓋掉。取到之後那個物件是不可變的一代，繼續用它安全。
@@ -460,21 +449,11 @@ public sealed class NavmeshManager : IDisposable
                     ? new NavmeshQuery.AvoidRadiusFilter(avoidCenter.Value, avoidRadius)
                     : null;
                 ApplyPathOptions(q);
-                return flying ? q.PathfindVolume(from, to, UseRaycasts, UseStringPulling, combined.Token, diving) : q.PathfindMesh(from, to, UseRaycasts, UseStringPulling, combined.Token, range, meshFilter);
-            }, combined.Token);
+                return flying ? q.PathfindVolume(from, to, UseRaycasts, UseStringPulling, cancel, diving) : q.PathfindMesh(from, to, UseRaycasts, UseStringPulling, cancel, range, meshFilter);
+            }, cancel);
             Log($"Pathfinding done: {path.Count} waypoints");
             return path;
-        }, combined.Token);
-
-        // 🔴 遞減與 linked CTS 的釋放**必須掛在工作的完成回呼上**，不能只放在 body 裡：
-        //    ExecuteWhenIdle 輪到這一節時 token 已取消，就直接轉成 Canceled、**完全不執行 body**
-        //    ⇒ 寫在 body 裡的話永遠不會跑。
-        _ = task.ContinueWith(_ =>
-        {
-            Interlocked.Decrement(ref _numActivePathfinds);
-            combined.Dispose();
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return task;
+        }, externalCancel);
     }
 
     // 只要座標、不要 area id 的版本。🔴 IPC 的 Nav.Pathfind / PathfindWithTolerance /
@@ -492,32 +471,44 @@ public sealed class NavmeshManager : IDisposable
     /// </summary>
     public Task<ZoneDetourResult> QueryPathAroundZones(Vector3 from, Vector3 to, float[]? zones, float horizon, CancellationToken externalCancel = default)
     {
-        var meshCTS = Volatile.Read(ref _currentCTS);
-        if (meshCTS == null)
-            throw new Exception($"Can't initiate query - navmesh is not loaded");
-
-        var pathfindCTS = Volatile.Read(ref _pathfindCTS);
-        var combined = CancellationTokenSource.CreateLinkedTokenSource(meshCTS.Token, pathfindCTS.Token, externalCancel);
-        Interlocked.Increment(ref _numActivePathfinds);
-        var task = ExecuteWhenIdle(async cancel =>
+        return RunPathfind(async cancel =>
         {
             Log($"Kicking off zone-avoiding pathfind from {from} to {to}");
             return await Task.Run(() =>
             {
-                combined.Token.ThrowIfCancellationRequested();
+                cancel.ThrowIfCancellationRequested();
                 var q = Query;
                 if (q == null)
                     throw new Exception($"Can't pathfind, navmesh did not build successfully");
                 var timer = Timer.Create();
                 ApplyPathOptions(q);
                 var detail = q.PathfindMeshDetailed(from, to, UseRaycasts, UseStringPulling);
-                var result = ZoneDetour.Repair(q, detail, from, to, zones, horizon, combined.Token);
+                var result = ZoneDetour.Repair(q, detail, from, to, zones, horizon, cancel);
                 ReportZoneQuery(from, to, horizon, detail, result, timer.Value());
                 return result;
-            }, combined.Token);
-        }, combined.Token);
+            }, cancel);
+        }, externalCancel);
+    }
 
-        // 與 QueryPath 同一個理由：工作在開始前就被取消時 delegate 不會執行，遞減只能掛在完成回呼。
+    // 尋路共用外殼：計入 Nav.PathfindInProgress，排進唯一工作鏈；body 收到的 token 是三種來源合併後的那一個。
+    private Task<T> RunPathfind<T>(Func<CancellationToken, Task<T>> body, CancellationToken externalCancel)
+    {
+        var meshCTS = Volatile.Read(ref _currentCTS);
+        if (meshCTS == null)
+            throw new Exception($"Can't initiate query - navmesh is not loaded");
+
+        // 工作可以被三種來源取消：網格被卸掉(_currentCTS)、外掛端要求取消全部尋路
+        // (_pathfindCTS，走 CancelAllPathfinds)、呼叫端自己的 token(externalCancel)。
+        // _pathfindCTS 同樣只讀一次：CancelAllPathfinds 會用 Interlocked.Exchange 換掉它，
+        // 讀兩次有可能一次拿到舊的、一次拿到新的。
+        var pathfindCTS = Volatile.Read(ref _pathfindCTS);
+        var combined = CancellationTokenSource.CreateLinkedTokenSource(meshCTS.Token, pathfindCTS.Token, externalCancel);
+        Interlocked.Increment(ref _numActivePathfinds);
+        var task = ExecuteWhenIdle(body, combined.Token);
+
+        // 🔴 遞減與 linked CTS 的釋放**必須掛在工作的完成回呼上**，不能只放在 body 裡：
+        //    ExecuteWhenIdle 輪到這一節時 token 已取消，就直接轉成 Canceled、**完全不執行 body**
+        //    ⇒ 寫在 body 裡的話永遠不會跑。
         _ = task.ContinueWith(_ =>
         {
             Interlocked.Decrement(ref _numActivePathfinds);
