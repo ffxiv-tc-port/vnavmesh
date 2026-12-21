@@ -80,6 +80,8 @@
   <ItemGroup>
     <!-- zh-TW externalized loc store, loaded by Localization.cs from the plugin dir. -->
     <Content Include="LanguageChineseTraditional.ini" CopyToOutputDirectory="PreserveNewest" />
+    <!-- BSD-3-Clause clause 2: binary redistributions (the packaged zip) must carry the notice. -->
+    <Content Include="..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
