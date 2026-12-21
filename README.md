@@ -52,3 +52,7 @@
 本分支為 [ffxiv-tc-port](https://github.com/ffxiv-tc-port) 針對台服官方繁中版維護的移植版。
 
 授權：上游未附授權。
+
+## 第三方來源
+
+- 部分地圖的導航網格修正資料（捷徑座標）取自 [AtmoOmen/Navex](https://github.com/AtmoOmen/Navex)（commit `9ecb712`，BSD-3-Clause 授權）。本插件不是 Navex，也不是 Navex 作者維護或認可的版本；版權聲明與授權全文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
