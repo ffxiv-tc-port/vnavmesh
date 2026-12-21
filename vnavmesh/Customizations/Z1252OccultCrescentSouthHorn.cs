@@ -69,5 +69,12 @@ internal class Z1252OccultCrescentSouthHorn : NavmeshCustomization
         // 刻意用 None 不用 Shortcut：打折的連結會壓低全區 MinCostMultiplier、弱化「找更短的路」；None 照一般走路計成本與跟隨。
         LinkPoints(mesh, new(-759.74f, 4.0f, -586.57f), new(-759.53f, 3.25f, -587.80f), Navmesh.AreaId.None); // 東北尖
         LinkPoints(mesh, new(-889.80f, 4.0f, -748.30f), new(-888.39f, 3.0f, -748.13f), Navmesh.AreaId.None); // 西緣
+
+        // 以下座標取自 AtmoOmen/Navex@9ecb712（Copyright (c) 2026 AtmoOmen (Navex).，BSD-3-Clause，全文見 repo 根 THIRD-PARTY-NOTICES.md）。
+        // 西南岸 X -510～-453 一帶：我方網格上兩端要繞約 280 米／80 米才接得上。照 Navex 的方向（第一條單向）；走路過去，用 None。
+        // Navex 同區其他捷徑、方盒與碎石壓平，我方網格上兩端本來就直線走得到或看不出要擋什麼，不收。
+        LinkPoints(mesh, new(-510.286f, 3.791191f, -605.326f), new(-492.67465f, 3.4225364f, -596.591f), Navmesh.AreaId.None);
+        LinkPoints(mesh, new(-453.55493f, 0f, -589.9885f), new(-461.67087f, 3.4977527f, -590.97705f), Navmesh.AreaId.None);
+        LinkPoints(mesh, new(-461.67087f, 3.4977527f, -590.97705f), new(-453.55493f, 0f, -589.9885f), Navmesh.AreaId.None);
     }
 }
