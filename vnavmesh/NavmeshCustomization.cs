@@ -84,7 +84,7 @@ public class NavmeshCustomization
         }
 
         var query = new DtNavMeshQuery(mesh);
-        var filter = new DtQueryDefaultFilter();
+        var filter = Navmesh.NewDefaultFilter();
         if (!TryResolveLinkEndpoint(query, filter, startPos, endPos, "起點", minReachablePolys, out var startRef, out var startPt, out var startFail))
         {
             CustomLinkTracker.Record(key, CurrentTerritory, startPos, endPos, CustomLinkResult.SkippedPrecheck, startFail);
@@ -364,6 +364,21 @@ public static class CreateParamsExtensions
         if (!aInside && !bInside)
             return;
 
+        AppendOffMeshConnection(config, ptA, ptB, radius, bidirectional, userID, 1, RcConstants.RC_WALKABLE_AREA);
+    }
+
+    /// <summary>向上跳躍連結用：自訂 area／flags、單向。兩端都在本 tile 才加入並回 true；其餘靜默略過回 false（呼叫端計數）。</summary>
+    public static bool TryAddOffMeshConnectionInTile(this DtNavMeshCreateParams config, Vector3 ptA, Vector3 ptB, float radius, int area, int flags)
+    {
+        bool insideTile(Vector3 p) => p.X >= config.bmin.X && p.Y >= config.bmin.Y && p.Z >= config.bmin.Z && p.X <= config.bmax.X && p.Y <= config.bmax.Y && p.Z <= config.bmax.Z;
+        if (!insideTile(ptA) || !insideTile(ptB))
+            return false;
+        AppendOffMeshConnection(config, ptA, ptB, radius, false, 0, flags, area);
+        return true;
+    }
+
+    private static void AppendOffMeshConnection(DtNavMeshCreateParams config, Vector3 ptA, Vector3 ptB, float radius, bool bidirectional, int userID, int flags, int area)
+    {
         Extend(ref config.offMeshConVerts, 6);
         config.offMeshConVerts[^6] = ptA.X;
         config.offMeshConVerts[^5] = ptA.Y;
@@ -376,7 +391,7 @@ public static class CreateParamsExtensions
         config.offMeshConDir[^1] = bidirectional ? DtNavMesh.DT_OFFMESH_CON_BIDIR : 0;
 
         Extend(ref config.offMeshConFlags, 1);
-        config.offMeshConFlags[^1] = 1;
+        config.offMeshConFlags[^1] = flags;
 
         config.offMeshConCount++;
 
@@ -384,7 +399,7 @@ public static class CreateParamsExtensions
         config.offMeshConRad[^1] = radius;
 
         Extend(ref config.offMeshConAreas, 1);
-        config.offMeshConAreas[^1] = RcConstants.RC_WALKABLE_AREA;
+        config.offMeshConAreas[^1] = area;
 
         Extend(ref config.offMeshConUserID, 1);
         config.offMeshConUserID[^1] = userID;

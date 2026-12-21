@@ -110,7 +110,7 @@ public static partial class ZoneDetour
         public readonly List<string>? Trace = trace;
         public readonly IDtQueryFilter Filter = new NavmeshQuery.TeleportAwareFilter();
         public DtRaycastHit Hit = new() { path = [] };
-        public readonly IDtQueryFilter LocalFilter = new DtQueryDefaultFilter();
+        public readonly IDtQueryFilter LocalFilter = Navmesh.NewDefaultFilter();
         public List<long> Corridor = [];
         public List<DtStraightPath> Straight = [];
         public int GridLeft = GridMaxExpansionsPerRepair;

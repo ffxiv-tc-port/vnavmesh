@@ -102,8 +102,9 @@ public static class PathShortening
     private static int _exceptionsLogged;
     private static int _unreachable, _unreachableFallback;
 
-    /// <summary>每個多邊形的無向連通區編號（[tile.index][poly.index]）；連結任一方向都算相連。sizes[編號]＝那一區的多邊形數。</summary>
-    public static int[][] BuildComponents(DtNavMesh nav, out int[] sizes)
+    /// <summary>每個多邊形的無向連通區編號（[tile.index][poly.index]）；連結任一方向都算相連。sizes[編號]＝那一區的多邊形數。
+    /// includeJumps=false 時向上跳躍連結多邊形不連任何人（各自成一區），結果與沒有跳躍連結的網格相同。</summary>
+    public static int[][] BuildComponents(DtNavMesh nav, out int[] sizes, bool includeJumps)
     {
         var maxTiles = nav.GetMaxTiles();
         var bases = new int[maxTiles];
@@ -133,12 +134,16 @@ public static class PathShortening
             for (int p = 0; p < tile.data.header.polyCount; ++p)
             {
                 var poly = tile.data.polys[p];
+                if (!includeJumps && (poly.flags & Navmesh.PolyFlagUpwardJump) != 0)
+                    continue;
                 for (int l = tile.polyLinks[poly.index]; l != DtNavMesh.DT_NULL_LINK; l = tile.links[l].next)
                 {
                     var nb = tile.links[l].refs;
                     if (nb == 0)
                         continue;
                     nav.GetTileAndPolyByRefUnsafe(nb, out var nbTile, out var nbPoly);
+                    if (!includeJumps && (nbPoly.flags & Navmesh.PolyFlagUpwardJump) != 0)
+                        continue;
                     var a = Find(bases[tile.index] + poly.index);
                     var b = Find(bases[nbTile.index] + nbPoly.index);
                     if (a != b)

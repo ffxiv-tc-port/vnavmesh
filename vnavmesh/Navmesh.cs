@@ -34,12 +34,19 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
         Warp = 0x01,        // 直接傳送(以太之光之類),目前沒有實作
         ClientPath = 0x02,  // 走進觸發區之後由客戶端播的固定路徑(宇宙快線、部分副本轉場)
         Shortcut = 0x04,    // 一般走路速度的捷徑,只是整條路比較短(跳下平台、穿過 recast 認為太窄的縫)
+        UpwardJump = 0x08,  // 建置時產生的向上跳躍連結(起跳點那一側);只有 SimpleMove 的尋路會走
 
         Endpoint = 0x10,    // 終點側要標起來,供 FollowPath 的邏輯與尋路啟發式使用
         ClientPathEnd = ClientPath | Endpoint,
 
         Default = 0x3F
     }
+
+    /// <summary>向上跳躍連結多邊形的 poly.flags 位元（地面多邊形恆為 1）。預設篩選器排除它，網格裡有跳躍連結時一般尋路結果不變。</summary>
+    public const int PolyFlagUpwardJump = 0x2;
+
+    /// <summary>取代裸 <c>new DtQueryDefaultFilter()</c>：同樣全收，但排除向上跳躍連結。</summary>
+    public static DtQueryDefaultFilter NewDefaultFilter() => new(0xffff, PolyFlagUpwardJump, []);
 
     // throws an exception on failure；不比對遊戲版本（離線工具用）。
     public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion) => Deserialize(reader, expectedCustomizationVersion, null);

@@ -66,6 +66,9 @@ public class Config
     // （見 NavmeshCustomization.LinkPoints／TryResolveLinkEndpoint）。
     public bool GateCustomLinksByDevGrade = true;
 
+    // 向上跳躍連結（UpwardJumpLinks）：網格多產生跳上矮台的連結，只有 SimpleMove 會走；改了會重載網格（另存快取）。
+    public bool UpwardJumpLinks;
+
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
     public event Action? Modified;
@@ -163,6 +166,7 @@ public class Config
         }
         if (ImGui.Checkbox("Show active waypoints".Loc(), ref ShowWaypoints))
             NotifyModified();
+        CheckboxWithHelp("Jump up onto low ledges".Loc(), ref UpwardJumpLinks, "The walking navmesh also gets one-way links for jumping up onto ledges about 0.75 to 1.5 yalms high that cannot be walked up. Only routes started with move-to (SimpleMove, including other plugins that use it) take these links, and only when walking around is much longer; the character jumps once at the takeoff point and tries at most once more. Other plugins that ask for a path to follow themselves get the same routes as with this off. Changing this reloads the navmesh of the current area (the first time it is built again and saved as a separate cache file). Off = unchanged.".Loc());
         CheckboxWithHelp("Find shorter ground paths".Loc(), ref ShortenPaths, "Ground paths are also searched with two more accurate methods, and the shortest valid result is used. The chosen route is never longer than the previous method's, at the cost of a little extra computation per search. When the destination cannot be reached, the path heads for the closest reachable point right away instead of searching the whole area first. Turn this off to use only the previous method. Flying paths are not affected.".Loc());
         if (ImGui.CollapsingHeader("Flying pathfinding (advanced)###vnavFlyAdvanced".Loc()))
         {

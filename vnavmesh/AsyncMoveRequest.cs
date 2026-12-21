@@ -244,6 +244,7 @@ public class AsyncMoveRequest : IDisposable
                 {
                     var path = _pendingTask.Result;
                     Service.Log.Information($"Pathfinding complete");
+                    NoteUpwardJumps(path);
                     _follow.Move(path, !_pendingFly, _pendingDestRange, pending?.Owner);
                     // 呼叫端執行緒的 CancelIfOwner 可能落在上面的檢查與 Move 之間：它先標旗標再清路徑，所以這裡重看一次就不會漏。
                     if (pending is { CancelledByOwner: true, Owner: { } owner })
@@ -370,7 +371,7 @@ public class AsyncMoveRequest : IDisposable
         Volatile.Write(ref _pendingRequest, new PendingRequest(dest, fly, range, start, cancelGeneration, owner, cts));
         try
         {
-            _pendingTask = _manager.QueryPath(start, dest, fly, range, cts.Token);
+            _pendingTask = _manager.QueryPath(start, dest, fly, range, cts.Token, allowUpwardJumps: Service.Config.UpwardJumpLinks);
         }
         catch
         {
@@ -409,6 +410,17 @@ public class AsyncMoveRequest : IDisposable
         var last = Interlocked.Read(ref _lastDuplicateLogTicks);
         if (now - last >= DuplicateLogMinIntervalTicks && Interlocked.CompareExchange(ref _lastDuplicateLogTicks, now, last) == last)
             Service.Log.Information($"[AsyncMoveRequest] 算路進行中又收到同一終點的移動請求，已併進進行中的那一筆、不取消也不重算（近 10 秒 {Interlocked.Exchange(ref _duplicatesSinceLog, 0)} 次；終點 {dest:f2}）。呼叫端只看 Path.IsRunning 就重送時，算路期間會一直重送；也判 SimpleMove.PathfindInProgress 可以省掉這些請求。");
+    }
+
+    // 路徑用到向上跳躍連結時記一行（要使用者回報的診斷）；沒用到不記。
+    private static void NoteUpwardJumps(List<Waypoint> path)
+    {
+        var jumps = 0;
+        foreach (var w in path)
+            if (w.Type == Navmesh.AreaId.UpwardJump)
+                ++jumps;
+        if (jumps > 0)
+            Service.Log.Information($"[AsyncMoveRequest] 這條路徑用到 {jumps} 個向上跳躍連結（設定「向上跳躍連結」開著）；到起跳點會跳一次，失敗最多再試一次。");
     }
 
     // 取消有兩種樣子：工作開始前就取消 ⇒ IsCanceled；已經在跑的工作讀到被取消的內層工作

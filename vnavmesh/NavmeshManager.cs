@@ -36,6 +36,9 @@ public sealed class NavmeshManager : IDisposable
     // 目前區域鍵裡的住宅分區（0＝不分區），與 _currentKey 一起換；只在框架執行緒讀寫，建置時抄進 SceneDefinition 組快取鍵。
     private byte _currentDivision;
 
+    // 目前（或建置中）網格是否帶向上跳躍連結；Reload 時從設定抄下。Update 發現設定不同才重載 ⇒ 設定關且沒動過時永不因此重建。
+    private bool _meshUpwardJumps;
+
     /// <summary>
     /// 同一代的導航網格與查詢物件，<b>永遠成對</b>。
     /// 🔑 參考型別的指派是原子的 ⇒ 讀到的永遠是完整的一代，不會是半舊半新。
@@ -314,10 +317,17 @@ public sealed class NavmeshManager : IDisposable
             Reload(true);
             // mesh load is now in progress
         }
+        else if (prevKey.Length > 0 && Service.Config.UpwardJumpLinks != Volatile.Read(ref _meshUpwardJumps))
+        {
+            Service.Log.Information($"[NavmeshManager] 設定「向上跳躍連結」改為{(Service.Config.UpwardJumpLinks ? "開" : "關")}，重新載入導航網格（另存一份快取，不覆蓋原本的）。");
+            Reload(true);
+        }
     }
 
     public bool Reload(bool allowLoadFromCache)
     {
+        var upwardJumps = Service.Config.UpwardJumpLinks;
+        Volatile.Write(ref _meshUpwardJumps, upwardJumps);
         ClearState();
         if (CurrentKey.Length > 0)
         {
@@ -362,7 +372,7 @@ public sealed class NavmeshManager : IDisposable
                     var scene = new SceneDefinition();
                     scene.FillFromActiveLayout();
                     scene.HousingDivision = _currentDivision;
-                    var cacheKey = GetCacheKey(scene);
+                    var cacheKey = GetCacheKey(scene, upwardJumps);
                     return (cacheKey, scene);
                 }, cancel);
 
@@ -383,7 +393,7 @@ public sealed class NavmeshManager : IDisposable
                 Navmesh navmesh;
                 try
                 {
-                    navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, progress, cancel), cancel);
+                    navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, upwardJumps, allowLoadFromCache, progress, cancel), cancel);
                 }
                 finally
                 {
@@ -489,7 +499,8 @@ public sealed class NavmeshManager : IDisposable
 
     // ⚠️ 參數順序刻意與上游一致(range 在 externalCancel 之前),讓日後追上游不必再改一次。
     //    順序換了但型別不相容(float vs CancellationToken),舊的位置引數呼叫會編譯失敗而不是靜默錯位。
-    public Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
+    /// <param name="allowUpwardJumps">只有 SimpleMove（AsyncMoveRequest）傳 true：地面路徑可走向上跳躍連結（網格沒有跳躍連結時無效果）。</param>
+    public Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0, bool allowUpwardJumps = false)
     {
         return RunPathfind(async cancel =>
         {
@@ -510,9 +521,10 @@ public sealed class NavmeshManager : IDisposable
                 //    所以這裡**明講**它沒生效,而不是安靜地忽略參數。
                 if (flying && avoidCenter != null && avoidRadius > 0)
                     Service.Log.Information($"[NavmeshManager] 飛行路徑尚未支援迴避圓(中心 {avoidCenter} 半徑 {avoidRadius:f1}),本次忽略該參數。");
-                var meshFilter = !flying && avoidCenter != null && avoidRadius > 0
-                    ? new NavmeshQuery.AvoidRadiusFilter(avoidCenter.Value, avoidRadius)
-                    : null;
+                var avoid = !flying && avoidCenter != null && avoidRadius > 0;
+                NavmeshQuery.TeleportAwareFilter? meshFilter = avoid
+                    ? new NavmeshQuery.AvoidRadiusFilter(avoidCenter!.Value, avoidRadius) { AllowUpwardJumps = allowUpwardJumps }
+                    : allowUpwardJumps ? NavmeshQuery.UpwardJumpFilter : null;
                 ApplyPathOptions(q);
                 return flying ? q.PathfindVolume(from, to, UseRaycasts, UseStringPulling, cancel, diving) : q.PathfindMesh(from, to, UseRaycasts, UseStringPulling, cancel, range, meshFilter);
             }, cancel);
@@ -846,7 +858,8 @@ public sealed class NavmeshManager : IDisposable
         return $"{terrRow?.Bg}//{filterKey:X}//{LayoutUtils.FestivalsString(layout->ActiveFestivals)}//{LayoutUtils.SharedGroupStatesString(sgs)}";
     }
 
-    internal static unsafe string GetCacheKey(SceneDefinition scene)
+    /// <param name="upwardJumps">網格帶向上跳躍連結時快取鍵多一段 __jump（MeshCacheCleanup.ProducibleName 要同步）；false 時與原格式逐字相同。</param>
+    internal static unsafe string GetCacheKey(SceneDefinition scene, bool upwardJumps = false)
     {
         // note: festivals are active globally, but majority of zones don't have festival-specific layers, so we only want real ones in the cache key
         // LayoutWorld.Instance() is [StaticAddress(..., isPointer: true)] and can legitimately be null.
@@ -873,7 +886,7 @@ public sealed class NavmeshManager : IDisposable
             return "";
 
         var divisionPart = scene.HousingDivision != 0 ? $"__div{scene.HousingDivision}" : "";
-        return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{HexNumbers(scene.FestivalLayers)}__{CacheKeySharedGroupPart(scene)}{divisionPart}";
+        return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{HexNumbers(scene.FestivalLayers)}__{CacheKeySharedGroupPart(scene)}{divisionPart}{(upwardJumps ? "__jump" : "")}";
     }
 
     private static string HexNumbers<T>(IEnumerable<T> nums) where T : INumber<T> => string.Join('.', nums.Select(n => n.ToString("X", CultureInfo.InvariantCulture)));
@@ -934,7 +947,7 @@ public sealed class NavmeshManager : IDisposable
         }, default);
     }
 
-    private Navmesh BuildNavmesh(SceneDefinition scene, string cacheKey, bool allowLoadFromCache, LoadProgress progress, CancellationToken cancel)
+    private Navmesh BuildNavmesh(SceneDefinition scene, string cacheKey, bool upwardJumps, bool allowLoadFromCache, LoadProgress progress, CancellationToken cancel)
     {
         Log($"Build task started: '{cacheKey}'");
         var customization = NavmeshCustomizationRegistry.ForTerritory(scene.TerritoryID);
@@ -977,7 +990,7 @@ public sealed class NavmeshManager : IDisposable
         cancel.ThrowIfCancellationRequested();
 
         // cache doesn't exist or can't be used for whatever reason - build navmesh from scratch
-        var builder = new NavmeshBuilder(scene, customization);
+        var builder = new NavmeshBuilder(scene, customization) { UpwardJumpLinks = upwardJumps };
         var deltaProgress = 0.99f / (builder.NumTilesX * builder.NumTilesZ);
         var buildTimer = Timer.Create();
         builder.BuildTiles(() =>
@@ -986,7 +999,7 @@ public sealed class NavmeshManager : IDisposable
             cancel.ThrowIfCancellationRequested();
         }, keepIntermediates: false, cancel);
         // 逐 tile 那行是 Verbose，整次建置只有這一行給使用者回報。
-        Service.Log.Information($"[NavmeshManager] navmesh「{zone}」建好：{builder.TilesBuilt} 個 tile（{CountTilesWithData(builder.Navmesh.Mesh)} 個有資料）、耗時 {buildTimer.Value().TotalMilliseconds:f0} ms（{rebuildReason}；快取鍵 {cacheKey}）");
+        Service.Log.Information($"[NavmeshManager] navmesh「{zone}」建好：{builder.TilesBuilt} 個 tile（{CountTilesWithData(builder.Navmesh.Mesh)} 個有資料）、耗時 {buildTimer.Value().TotalMilliseconds:f0} ms（{rebuildReason}；快取鍵 {cacheKey}）{(upwardJumps ? $"；向上跳躍連結 {builder.UpwardJumpLinksAdded} 條（跨 tile 略過 {builder.UpwardJumpLinksSkipped} 條）" : "")}");
 
         WriteCache(builder.Navmesh, cache, zone);
         customization.CustomizeMesh(builder.Navmesh, layers);

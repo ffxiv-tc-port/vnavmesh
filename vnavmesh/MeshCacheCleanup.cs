@@ -8,7 +8,7 @@ using System.Threading;
 
 namespace Navmesh;
 
-// 契約：快取檔名只由 NavmeshManager.GetCacheKey 組成：<Bg 的 / 換 _>__<篩選鍵>__<節慶>__<共享群組或 scene+雜湊>[__div<分區>]；唯一讀取點是 BuildNavmesh。
+// 契約：快取檔名只由 NavmeshManager.GetCacheKey 組成：<Bg 的 / 換 _>__<篩選鍵>__<節慶>__<共享群組或 scene+雜湊>[__div<分區>][__jump]；唯一讀取點是 BuildNavmesh。
 //   改鍵格式或新增讀快取的地方，要同步放寬 ProducibleName，否則新格式的檔會被當成孤兒刪掉。
 // - 只認定兩種「現版永遠不會讀」：檔名不可能由現版組出；檔頭格式版本較舊或遊戲版本不同（讀了也是丟掉重建）。
 //   其餘（讀不到、被鎖、檔頭看不懂、格式版本較新、自訂化版本不同）一律保留。
@@ -23,7 +23,7 @@ internal static class MeshCacheCleanup
 
     // 刻意比實際格式寬（hex 大小寫都收、Bg 段任意）：寬了只會少刪，窄了會刪到要用的檔。
     private static readonly Regex ProducibleName = new(
-        @"^.+__[0-9A-Fa-f]+__[0-9A-Fa-f.]*__(?:[0-9A-Fa-f.]*|scene[0-9A-Fa-f]+)(?:__div[0-9]+)?$",
+        @"^.+__[0-9A-Fa-f]+__[0-9A-Fa-f.]*__(?:[0-9A-Fa-f.]*|scene[0-9A-Fa-f]+)(?:__div[0-9]+)?(?:__jump)?$",
         RegexOptions.CultureInvariant);
 
     public static bool IsProducibleName(string fileNameWithoutExtension) => ProducibleName.IsMatch(fileNameWithoutExtension);

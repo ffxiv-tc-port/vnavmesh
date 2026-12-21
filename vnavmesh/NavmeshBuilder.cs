@@ -46,6 +46,14 @@ public class NavmeshBuilder
     private int _tilesBuilt;
     public int TilesBuilt => Volatile.Read(ref _tilesBuilt);
 
+    /// <summary>產生向上跳躍連結（建置前設定）。false 時建置流程與網格逐位元組和沒有這個功能時相同。</summary>
+    public bool UpwardJumpLinks { get; init; }
+    private int _upwardJumpLinksAdded;
+    private int _upwardJumpLinksSkipped;
+    public int UpwardJumpLinksAdded => Volatile.Read(ref _upwardJumpLinksAdded);
+    /// <summary>端點不全在同一塊 tile 而略過的條數（產生器只在 tile 內部取點，預期恆 0）。</summary>
+    public int UpwardJumpLinksSkipped => Volatile.Read(ref _upwardJumpLinksSkipped);
+
     // 不保留中間資料時各建置執行緒輪流重用的大陣列；份數不超過同時建置的 tile 數，BuildTiles 結束即放掉。
     // 高度場的 span 分頁另外放在所有 tile 共用的 _spanPages：每塊只佔它真的用到的頁數。
     private sealed class TileScratch
@@ -274,6 +282,8 @@ public class NavmeshBuilder
         // 4. mark spans that are too close to unwalkable as unwalkable, to account for actor's non-zero radius
         // this changes area of some spans from walkable to non-walkable
         // note that before this step, compact heightfield has no non-walkable spans
+        // 向上跳躍要找的懸崖邊緣正是侵蝕會清掉的那一圈，所以先留一份侵蝕前的 areas。
+        int[]? preErosionAreas = UpwardJumpLinks ? chf.areas.AsSpan(0, chf.spanCount).ToArray() : null;
         RcAreas.ErodeWalkableArea(Telemetry, _walkableRadiusVoxels, chf);
         // note: this is the good time to mark convex poly areas with custom area ids
 
@@ -399,6 +409,17 @@ public class NavmeshBuilder
                 Settings.EdgeJumpHeight
             );
             addConnections(bl.Build(cfg, JumpLinkType.EDGE_JUMP));
+        }
+
+        if (preErosionAreas != null)
+        {
+            foreach (var link in global::Navmesh.UpwardJumpLinks.Generate(chf, preErosionAreas, _walkableClimbVoxels, _walkableHeightVoxels))
+            {
+                if (navmeshConfig.TryAddOffMeshConnectionInTile(link.Start, link.End, Settings.AgentRadius, (int)Navmesh.AreaId.UpwardJump, Navmesh.PolyFlagUpwardJump))
+                    Interlocked.Increment(ref _upwardJumpLinksAdded);
+                else
+                    Interlocked.Increment(ref _upwardJumpLinksSkipped);
+            }
         }
 
         var navmeshData = DtNavMeshBuilder.CreateNavMeshData(navmeshConfig);

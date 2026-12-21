@@ -40,10 +40,18 @@ public class NavmeshQuery
     {
         private readonly DtQueryDefaultFilter _f = new();
 
+        /// <summary>true＝可以走向上跳躍連結（只給 SimpleMove 的尋路）；預設 false＝跳躍連結當作不存在。</summary>
+        public bool AllowUpwardJumps { get; init; }
+
+        /// <summary>每條向上跳躍連結的固定罰分（成本單位＝每米 10，即 12 米），讓能走路繞過去時不跳。</summary>
+        public const float UpwardJumpPenalty = 120f;
+
         public float GetCost(RcVec3f pa, RcVec3f pb, long prevRef, DtMeshTile prevTile, DtPoly prevPoly, long curRef, DtMeshTile curTile, DtPoly curPoly, long nextRef, DtMeshTile nextTile, DtPoly nextPoly)
         {
             var cst = _f.GetCost(pa, pb, prevRef, prevTile, prevPoly, curRef, curTile, curPoly, nextRef, nextTile, nextPoly);
-            return cst * CostMultiplier(curPoly.GetArea(), nextPoly?.GetArea() ?? 0);
+            var area = curPoly.GetArea();
+            var res = cst * CostMultiplier(area, nextPoly?.GetArea() ?? 0);
+            return area == (int)Navmesh.AreaId.UpwardJump ? res + UpwardJumpPenalty : res;
         }
 
         /// <summary>GetCost 的倍率：一般 10；正在跨越連結本身時按連結種類打折。</summary>
@@ -53,6 +61,9 @@ public class NavmeshQuery
 
             var curArea = (Navmesh.AreaId)curPolyArea;
             var nextArea = (Navmesh.AreaId)nextPolyArea;
+
+            if (curArea == Navmesh.AreaId.UpwardJump)
+                return 15;
 
             // 兩者只差 Endpoint 這一個位 ⇒ 這一步正好是在跨越連結本身(起點多邊形 -> 終點多邊形)
             if ((curArea ^ nextArea) == Navmesh.AreaId.Endpoint)
@@ -67,7 +78,7 @@ public class NavmeshQuery
             return costMulti;
         }
 
-        public virtual bool PassFilter(long refs, DtMeshTile tile, DtPoly poly) => true;
+        public virtual bool PassFilter(long refs, DtMeshTile tile, DtPoly poly) => AllowUpwardJumps || (poly.flags & Navmesh.PolyFlagUpwardJump) == 0;
     }
 
     // 排除任何與 XZ 平面上一個圓相交的多邊形。起點/終點必須在圓外,否則 FindPath 會失敗。
@@ -79,6 +90,8 @@ public class NavmeshQuery
 
         public override bool PassFilter(long refs, DtMeshTile tile, DtPoly poly)
         {
+            if (!base.PassFilter(refs, tile, poly))
+                return false;
             if (poly.vertCount == 0)
                 return true;
 
@@ -112,8 +125,10 @@ public class NavmeshQuery
 
     public DtNavMeshQuery MeshQuery;
     public VoxelPathfind? VolumeQuery;
-    private readonly IDtQueryFilter _filter = new DtQueryDefaultFilter();
+    private readonly IDtQueryFilter _filter = Navmesh.NewDefaultFilter();
     private readonly IDtQueryFilter _pathFilter = new TeleportAwareFilter();
+    /// <summary>允許向上跳躍連結的地面尋路篩選器（無狀態，可共用）。</summary>
+    public static readonly TeleportAwareFilter UpwardJumpFilter = new() { AllowUpwardJumps = true };
 
     /// <summary>上一次 <see cref="PathfindMesh"/> 走過的多邊形串。🔴 這是內部緩衝的直接參照而非
     /// 快照：下一次 <see cref="PathfindMesh"/> 會就地清空並改寫它 ⇒ 只在該次呼叫完成後、下一次
@@ -201,6 +216,8 @@ public class NavmeshQuery
     // 每個多邊形的無向連通區編號，延後到第一次用到才建（在尋路工作鏈上，不在框架執行緒）。
     private int[][]? _components;
     private int[] _componentSizes = [];
+    private int[][]? _componentsWithJumps; // 連通區含向上跳躍連結；只給允許跳躍的篩選器用
+    private int[] _componentSizesWithJumps = [];
 
     // 延後到第一次用到才掃（在尋路工作鏈上，不在框架執行緒）；-1＝還沒掃。
     private float _minCostMultiplier = -1;
@@ -285,12 +302,14 @@ public class NavmeshQuery
         PathShortening.Report(kind, from, to, oldLength, winner != null ? bestLength : float.NaN, adopt, winner ?? "", reject, legacyTime, newTime);
     }
 
-    private int ComponentOf(long polyRef)
+    private int ComponentOf(long polyRef, bool withJumps)
     {
         var nav = MeshQuery.GetAttachedNavMesh();
-        _components ??= PathShortening.BuildComponents(nav, out _componentSizes);
+        var components = withJumps
+            ? _componentsWithJumps ??= PathShortening.BuildComponents(nav, out _componentSizesWithJumps, true)
+            : _components ??= PathShortening.BuildComponents(nav, out _componentSizes, false);
         nav.GetTileAndPolyByRefUnsafe(polyRef, out var tile, out var poly);
-        return _components[tile.index][poly.index];
+        return components[tile.index][poly.index];
     }
 
     /// <summary>搜尋最近可達點時依序試的立方體半邊長（米）；都找不到就照舊算法搜。</summary>
@@ -301,19 +320,20 @@ public class NavmeshQuery
 
     // 起點與終點不在同一個無向連通區＝一定走不到：舊算法要把起點那一區整個搜完才回部分路徑。
     // 改成直接找同一區離終點最近的點當這次的目標；半徑 r 內找到且距離 ≤ r 才算數（更近的點一定也在框內）。
-    private bool TryNearestReachable(long startRef, long endRef, Vector3 to, out long nearRef, out Vector3 nearPoint)
+    private bool TryNearestReachable(long startRef, long endRef, Vector3 to, bool withJumps, out long nearRef, out Vector3 nearPoint)
     {
         nearRef = 0;
         nearPoint = default;
-        var comp = ComponentOf(startRef);
-        if (comp == ComponentOf(endRef) || _componentSizes[comp] < MinComponentPolysForNearest)
+        var comp = ComponentOf(startRef, withJumps);
+        var sizes = withJumps ? _componentSizesWithJumps : _componentSizes;
+        if (comp == ComponentOf(endRef, withJumps) || sizes[comp] < MinComponentPolysForNearest)
             return false;
         foreach (var r in NearestReachableRadii)
         {
             var best = float.MaxValue;
             foreach (var p in FindIntersectingMeshPolys(to, new(r, r, r)))
             {
-                if (ComponentOf(p) != comp || FindNearestPointOnMeshPoly(to, p) is not { } c)
+                if (ComponentOf(p, withJumps) != comp || FindNearestPointOnMeshPoly(to, p) is not { } c)
                     continue;
                 var d = Vector3.Distance(c, to);
                 if (d < best)
@@ -335,7 +355,8 @@ public class NavmeshQuery
     {
         goalRef = endRef;
         goal = to;
-        if (ShortenPaths && range <= 0 && TryNearestReachable(startRef, endRef, to, out var nearRef, out var nearPoint))
+        var withJumps = filter is TeleportAwareFilter { AllowUpwardJumps: true };
+        if (ShortenPaths && range <= 0 && TryNearestReachable(startRef, endRef, to, withJumps, out var nearRef, out var nearPoint))
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var near = MeshQuery.FindPath(startRef, nearRef, from.SystemToRecast(), nearPoint.SystemToRecast(), filter, ref corridor, LegacyOption(range, useRaycast));
@@ -714,6 +735,11 @@ public class NavmeshQuery
                 continue; // already visited
 
             MeshQuery.GetAttachedNavMesh().GetTileAndPolyByRefUnsafe(next, out var nextTile, out var nextPoly);
+            if (next != starting && (nextPoly.flags & Navmesh.PolyFlagUpwardJump) != 0)
+            {
+                result.Remove(next); // 跳躍連結不算「走得到」：這份集合給 Nav.BuildBitmap，要與沒有跳躍連結的網格相同
+                continue;
+            }
             for (int i = nextTile.polyLinks[nextPoly.index]; i != DtNavMesh.DT_NULL_LINK; i = nextTile.links[i].next)
             {
                 long neighbourRef = nextTile.links[i].refs;

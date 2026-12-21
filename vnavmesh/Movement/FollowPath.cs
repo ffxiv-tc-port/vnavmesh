@@ -49,6 +49,15 @@ public class FollowPath : IDisposable
     private OverrideMovement _movement = new();
     private DateTime _nextJump;
 
+    // 向上跳躍連結（只在框架執行緒讀寫）：每一段（路徑陣列＋落點索引）最多跳 MaxUpwardJumpAttempts 次，用完交給卡住診斷。
+    private const int MaxUpwardJumpAttempts = 2;
+    private const long UpwardJumpRetryMs = 1000;
+    private const float UpwardJumpLandedSlack = 0.3f;
+    private Waypoint[]? _jumpPathAll;
+    private int _jumpIndex;
+    private int _jumpAttempts;
+    private long _jumpLastMs;
+
     // 「路徑要飛但沒上坐騎」的診斷節流。這個分支每幀都會走到,無節流地寫 log 就是洗版。
     // 要使用者回報的診斷，寫 Information。
     private static readonly TimeSpan NeedMountLogInterval = TimeSpan.FromSeconds(10);
@@ -377,6 +386,9 @@ public class FollowPath : IDisposable
                 }
             }
 
+            if (IgnoreDeltaY && _movement.Enabled && path.Consumed > 0 && path.All[path.Consumed - 1].Type == Navmesh.AreaId.UpwardJump)
+                TryUpwardJump(path, player.Position);
+
             _camera.Enabled = Service.Config.AlignCameraToMovement;
             _camera.SpeedH = _camera.SpeedV = 360.Degrees();
             _camera.DesiredAzimuth = Angle.FromDirectionXZ(_movement.DesiredPosition - player.Position) + 180.Degrees();
@@ -603,7 +615,7 @@ public class FollowPath : IDisposable
     {
         var barrier = path.Count - 1;
         for (var i = 0; i < path.Count; ++i)
-            if (CheckCondition(path[i].Type, out _))
+            if (CheckCondition(path[i].Type, out _) || path[i].Type == Navmesh.AreaId.UpwardJump)
             {
                 barrier = i;
                 break;
@@ -961,11 +973,47 @@ public class FollowPath : IDisposable
           + $"目前位置 {playerPos:f1}，終點 {dest:f1}，剩餘 {path.Count} 個路徑點。"
           + $"⇒ 這不是尋路壞掉：路徑算好了、Path.IsRunning 也回 true，純粹是移動被壓住。");
     }
-    private unsafe void ExecuteJump()
+    // 隊首是向上跳躍連結的落點（起跳點剛被消耗）：跑到起跳距離內就跳。已經在上面、空中、潛水時不跳。
+    private void TryUpwardJump(PathSnapshot path, Vector3 playerPos)
+    {
+        if (!ReferenceEquals(path.All, _jumpPathAll) || path.Consumed != _jumpIndex)
+        {
+            _jumpPathAll = path.All;
+            _jumpIndex = path.Consumed;
+            _jumpAttempts = 0;
+            _jumpLastMs = long.MinValue / 2;
+        }
+
+        var takeoff = path.All[path.Consumed - 1].Position;
+        var landing = path[0].Position;
+        if (playerPos.Y >= landing.Y - UpwardJumpLandedSlack
+            || Service.Condition[ConditionFlag.Jumping] || Service.Condition[ConditionFlag.InFlight] || Service.Condition[ConditionFlag.Diving])
+            return;
+        var toLanding = new Vector2(landing.X - playerPos.X, landing.Z - playerPos.Z).Length();
+        var planned = new Vector2(landing.X - takeoff.X, landing.Z - takeoff.Z).Length();
+        var now = Environment.TickCount64;
+        if (toLanding <= 0.5f || toLanding > planned + 0.15f || now - _jumpLastMs < UpwardJumpRetryMs)
+            return;
+
+        if (_jumpAttempts >= MaxUpwardJumpAttempts)
+        {
+            if (_jumpAttempts++ == MaxUpwardJumpAttempts)
+                Service.Log.Information($"[向上跳躍] 跳了 {MaxUpwardJumpAttempts} 次仍沒上到落點 {landing:f1}（目前 {playerPos:f1}），不再跳；接下來由卡住診斷處理。");
+            return;
+        }
+        if (!ExecuteJump())
+            return;
+        ++_jumpAttempts;
+        _jumpLastMs = now;
+        Service.Log.Information($"[向上跳躍] 第 {_jumpAttempts}/{MaxUpwardJumpAttempts} 次起跳：位置 {playerPos:f1}，落點 {landing:f1}（距離 {toLanding:f1} 碼，高 {landing.Y - playerPos.Y:f1} 碼）。");
+    }
+
+    /// <summary>回 true＝這一次真的送出了跳躍（潛水、位址解不出來、100 毫秒節流內都回 false）。</summary>
+    private unsafe bool ExecuteJump()
     {
         // Unable to jump while diving, prevents spamming error messages.
         if (Service.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.Diving])
-            return;
+            return false;
 
         // 任一位址解不出來時下面兩個呼叫都會擲例外，而這裡在每幀的跟隨路徑上：只停用跳躍。
         if (ActionManager.Addresses.Instance.Value == 0 || ActionManager.Addresses.UseAction.Value == 0)
@@ -973,14 +1021,16 @@ public class FollowPath : IDisposable
             FeatureHealth.Report("action.jump",
                 "Jumping while following a path is off (action address not found): the character may get stuck where a jump is needed.",
                 "[FollowPath] ActionManager／UseAction 的位址解不出來（遊戲改版後常見），只停用跟隨路徑時的跳躍：路徑照常跟隨，需要跳躍的地方可能卡住。");
-            return;
+            return false;
         }
 
         if (DateTime.Now >= _nextJump)
         {
             ActionManager.Instance()->UseAction(ActionType.GeneralAction, 2);
             _nextJump = DateTime.Now.AddMilliseconds(100);
+            return true;
         }
+        return false;
     }
 
     // 舊式入口:整條路徑都當成一般走路點(AreaId.Default)。
