@@ -1105,6 +1105,9 @@ public sealed class NavmeshManager : IDisposable
                 var t = task(token);
                 await ((Task)t).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 LogTaskError(t);
+                // 網格搜尋途中不看 token：算完時已被取消（換區、重載、CancelAll、呼叫端）的結果屬於作廢的請求，與開跑前取消同樣交回 Canceled。
+                if (t.IsCompletedSuccessfully)
+                    token.ThrowIfCancellationRequested();
                 return t.Result;
             });
             _lastLoadQueryTask = res;
