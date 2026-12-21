@@ -43,14 +43,21 @@ public sealed class NavmeshManager : IDisposable
     /// 同一代的導航網格與查詢物件，<b>永遠成對</b>。
     /// 🔑 參考型別的指派是原子的 ⇒ 讀到的永遠是完整的一代，不會是半舊半新。
     /// </summary>
-    public sealed class MeshGeneration(Navmesh? mesh, NavmeshQuery? query)
+    public sealed class MeshGeneration(Navmesh? mesh, NavmeshQuery? query, long epoch = 0)
     {
         public readonly Navmesh? Mesh = mesh;
         public readonly NavmeshQuery? Query = query;
+        /// <summary>發佈這一代時的 <see cref="MeshEpoch"/>。</summary>
+        public readonly long Epoch = epoch;
     }
 
     private static readonly MeshGeneration NoMesh = new(null, null);
     private MeshGeneration _generation = NoMesh;
+
+    // 每次 PublishMesh（含清空）加一，只增不減；IPC Nav.MeshEpoch 與 Nav.PathfindWithStatus 的世代。
+    private long _meshEpoch;
+
+    public long MeshEpoch => Interlocked.Read(ref _meshEpoch);
 
     /// <summary>一次取得同一代的網格與查詢物件。<b>同一個流程裡要用到兩者時一律走這支</b>，不要分兩次讀下面兩個屬性。</summary>
     public MeshGeneration Current => Volatile.Read(ref _generation);
@@ -65,7 +72,8 @@ public sealed class NavmeshManager : IDisposable
     /// </summary>
     private void PublishMesh(Navmesh? mesh, NavmeshQuery? query)
     {
-        Volatile.Write(ref _generation, mesh == null && query == null ? NoMesh : new MeshGeneration(mesh, query));
+        var epoch = Interlocked.Increment(ref _meshEpoch);
+        Volatile.Write(ref _generation, mesh == null && query == null ? NoMesh : new MeshGeneration(mesh, query, epoch));
         OnNavmeshChanged?.Invoke(mesh, query);
     }
 
@@ -502,36 +510,69 @@ public sealed class NavmeshManager : IDisposable
     /// <param name="allowUpwardJumps">只有 SimpleMove（AsyncMoveRequest）傳 true：地面路徑可走向上跳躍連結（網格沒有跳躍連結時無效果）。</param>
     public Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0, bool allowUpwardJumps = false)
     {
-        return RunPathfind(async cancel =>
-        {
-            Log($"Kicking off pathfind from {from} to {to}");
-            // 這裡（第一個 await 之前）還在框架執行緒上：遊戲狀態在這裡讀好再帶進尋路。
-            var diving = flying && Service.Condition[ConditionFlag.Diving];
-            var path = await Task.Run(() =>
-            {
-                cancel.ThrowIfCancellationRequested();
-                // 🔴 這一段跑在執行緒池上，而 ClearState 跑在框架執行緒 —— 所以只讀一次。
-                //    分兩次讀（檢查一次、使用一次）時，中間被清掉就會擲 NullReferenceException，
-                //    把下面那句寫給呼叫端看的說明蓋掉。取到之後那個物件是不可變的一代，繼續用它安全。
-                var q = Query;
-                if (q == null)
-                    throw new Exception($"Can't pathfind, navmesh did not build successfully");
-                Log($"Executing pathfind from {from} to {to}");
-                // ⚠️ 迴避圓目前只支援地面路徑(飛行路徑要繞圓得改 VoxelPathfind),
-                //    所以這裡**明講**它沒生效,而不是安靜地忽略參數。
-                if (flying && avoidCenter != null && avoidRadius > 0)
-                    Service.Log.Information($"[NavmeshManager] 飛行路徑尚未支援迴避圓(中心 {avoidCenter} 半徑 {avoidRadius:f1}),本次忽略該參數。");
-                var avoid = !flying && avoidCenter != null && avoidRadius > 0;
-                NavmeshQuery.TeleportAwareFilter? meshFilter = avoid
-                    ? new NavmeshQuery.AvoidRadiusFilter(avoidCenter!.Value, avoidRadius) { AllowUpwardJumps = allowUpwardJumps }
-                    : allowUpwardJumps ? NavmeshQuery.UpwardJumpFilter : null;
-                ApplyPathOptions(q);
-                return flying ? q.PathfindVolume(from, to, UseRaycasts, UseStringPulling, cancel, diving) : q.PathfindMesh(from, to, UseRaycasts, UseStringPulling, cancel, range, meshFilter);
-            }, cancel);
-            Log($"Pathfinding done: {path.Count} waypoints");
-            return path;
-        }, externalCancel);
+        return RunPathfind(async cancel => (await PathBody(from, to, flying, range, avoidCenter, avoidRadius, allowUpwardJumps, false, cancel)).Path, externalCancel);
     }
+
+    /// <summary>一次尋路的結果：路徑、分類、算的那一代。NoMesh＝沒有網格（只在 statusMode 時回，否則擲例外）。</summary>
+    private readonly record struct PathResult(List<Waypoint> Path, NavmeshQuery.PathOutcome Outcome, long Epoch, bool NoMesh);
+
+    // 與 Nav.Pathfind 同一套演算法。statusMode（Nav.PathfindWithStatus）只多兩件事：沒有網格回 NoMesh 不擲；
+    // 地面起／終點吸附不到時改用放寬的垂直範圍再試一次。必須在工作鏈這一節的框架執行緒上呼叫（讀潛水狀態）。
+    private async Task<PathResult> PathBody(Vector3 from, Vector3 to, bool flying, float range, Vector3? avoidCenter, float avoidRadius, bool allowUpwardJumps, bool statusMode, CancellationToken cancel)
+    {
+        Log($"Kicking off pathfind from {from} to {to}");
+        // 這裡（第一個 await 之前）還在框架執行緒上：遊戲狀態在這裡讀好再帶進尋路。
+        var diving = flying && Service.Condition[ConditionFlag.Diving];
+        var result = await Task.Run(() =>
+        {
+            cancel.ThrowIfCancellationRequested();
+            // 🔴 這一段跑在執行緒池上，而 ClearState 跑在框架執行緒 —— 所以只讀一次。
+            //    分兩次讀（檢查一次、使用一次）時，中間被清掉就會擲 NullReferenceException，
+            //    把下面那句寫給呼叫端看的說明蓋掉。取到之後那個物件是不可變的一代，繼續用它安全。
+            var gen = Current;
+            var q = gen.Query;
+            if (q == null)
+            {
+                if (statusMode)
+                    return new PathResult([], NavmeshQuery.PathOutcome.Failed, gen.Epoch, true);
+                throw new Exception($"Can't pathfind, navmesh did not build successfully");
+            }
+            Log($"Executing pathfind from {from} to {to}");
+            // ⚠️ 迴避圓目前只支援地面路徑(飛行路徑要繞圓得改 VoxelPathfind),
+            //    所以這裡**明講**它沒生效,而不是安靜地忽略參數。
+            if (flying && avoidCenter != null && avoidRadius > 0)
+                Service.Log.Information($"[NavmeshManager] 飛行路徑尚未支援迴避圓(中心 {avoidCenter} 半徑 {avoidRadius:f1}),本次忽略該參數。");
+            var avoid = !flying && avoidCenter != null && avoidRadius > 0;
+            NavmeshQuery.TeleportAwareFilter? meshFilter = avoid
+                ? new NavmeshQuery.AvoidRadiusFilter(avoidCenter!.Value, avoidRadius) { AllowUpwardJumps = allowUpwardJumps }
+                : allowUpwardJumps ? NavmeshQuery.UpwardJumpFilter : null;
+            ApplyPathOptions(q);
+            var path = flying ? q.PathfindVolume(from, to, UseRaycasts, UseStringPulling, cancel, diving) : q.PathfindMesh(from, to, UseRaycasts, UseStringPulling, cancel, range, meshFilter);
+            var outcome = q.LastOutcome;
+            if (statusMode && !flying && (outcome is NavmeshQuery.PathOutcome.NoStartPoint or NavmeshQuery.PathOutcome.NoEndPoint))
+            {
+                var f = SnapRelaxed(q, from);
+                var t = SnapRelaxed(q, to);
+                if (f == null || t == null)
+                    outcome = f == null ? NavmeshQuery.PathOutcome.NoStartPoint : NavmeshQuery.PathOutcome.NoEndPoint;
+                else
+                {
+                    path = q.PathfindMesh(f.Value, t.Value, UseRaycasts, UseStringPulling, cancel, range, meshFilter);
+                    outcome = q.LastOutcome;
+                }
+            }
+            return new PathResult(path, outcome, gen.Epoch, false);
+        }, cancel);
+        Log($"Pathfinding done: {result.Path.Count} waypoints");
+        return result;
+    }
+
+    /// <summary>放寬吸附的垂直半邊長（米）；水平與舊端點同為 5。</summary>
+    public const float RelaxedSnapHalfY = 32;
+
+    // 舊吸附（5,5,5）找得到就用原座標；找不到才用（5,32,5）找最近的網格點。
+    private static Vector3? SnapRelaxed(NavmeshQuery q, Vector3 p)
+        => q.FindNearestMeshPoly(p) != 0 ? p : q.FindNearestPointOnMesh(p, 5, RelaxedSnapHalfY);
 
     // 只要座標、不要 area id 的版本。🔴 IPC 的 Nav.Pathfind / PathfindWithTolerance /
     // PathfindCancelable 一直回 List<Vector3>,全艦隊消費端都照這個型別寫,**不可以改**。
@@ -539,6 +580,137 @@ public sealed class NavmeshManager : IDisposable
     {
         var result = await QueryPath(from, to, flying, range, externalCancel, avoidCenter, avoidRadius);
         return [.. result.Select(w => w.Position)];
+    }
+
+    /// <summary>IPC Nav.PathfindWithStatus 的狀態碼。🔴 跨插件契約：數值只增不改。</summary>
+    public enum PathfindStatus { Complete = 0, Partial = 1, WithinRange = 2, NoStartPoint = 3, NoEndPoint = 4, NotReady = 5, Cancelled = 6, Error = 7 }
+
+    // 帶擁有者、排隊或算路中的 Nav.PathfindWithStatus（只給 Nav.PathfindCancelOwned 找）。鎖內只動清單與旗標。
+    private sealed class OwnedPathfind(string owner, CancellationTokenSource cts)
+    {
+        public readonly string Owner = owner;
+        public readonly CancellationTokenSource Cts = cts;
+        private int _cancelled;
+        public bool MarkCancelled() => Interlocked.Exchange(ref _cancelled, 1) == 0;
+    }
+
+    private readonly object _ownedPathfindsLock = new();
+    private readonly List<OwnedPathfind> _ownedPathfinds = [];
+
+    /// <summary>
+    /// IPC Nav.PathfindWithStatus：演算法同 Nav.Pathfind（地面不走向上跳躍連結），永不擲例外、Task 永不 Faulted／Canceled。
+    /// 部分路徑與「停在容許範圍內」不接原終點；GapToTarget＝最後一點到 <paramref name="to"/> 的水平距離，沒有路徑＝-1。
+    /// 取消來源：呼叫端 token、Nav.PathfindCancelAll、網格卸載／重載、<see cref="CancelOwnedPathfinds"/>；算完時世代已變也算取消。
+    /// </summary>
+    public async Task<(List<Vector3> Path, int Status, long Epoch, float GapToTarget)> QueryPathWithStatus(Vector3 from, Vector3 to, bool flying, float range, string? owner, CancellationToken externalCancel)
+    {
+        var epoch = MeshEpoch;
+        CancellationTokenSource? linked = null;
+        OwnedPathfind? entry = null;
+        try
+        {
+            linked = CancellationTokenSource.CreateLinkedTokenSource(externalCancel);
+            if (owner != null)
+            {
+                entry = new(owner, linked);
+                lock (_ownedPathfindsLock)
+                    _ownedPathfinds.Add(entry);
+            }
+
+            Task<PathResult> task;
+            try
+            {
+                task = RunPathfind(cancel => PathBody(from, to, flying, range, null, 0, false, true, cancel), linked.Token);
+            }
+            catch (Exception) when (Volatile.Read(ref _currentCTS) == null)
+            {
+                return ([], (int)PathfindStatus.NotReady, epoch, -1);
+            }
+
+            var r = await task;
+            epoch = r.Epoch;
+            if (r.NoMesh)
+                return ([], (int)PathfindStatus.NotReady, epoch, -1);
+            if (r.Epoch != MeshEpoch)
+                return ([], (int)PathfindStatus.Cancelled, epoch, -1);
+
+            var status = r.Outcome switch
+            {
+                NavmeshQuery.PathOutcome.Complete => PathfindStatus.Complete,
+                NavmeshQuery.PathOutcome.Partial => PathfindStatus.Partial,
+                NavmeshQuery.PathOutcome.NoStartPoint => PathfindStatus.NoStartPoint,
+                NavmeshQuery.PathOutcome.NoEndPoint => PathfindStatus.NoEndPoint,
+                _ => PathfindStatus.Error,
+            };
+            if (status is not (PathfindStatus.Complete or PathfindStatus.Partial) || r.Path.Count == 0)
+                return ([], (int)(status is PathfindStatus.Complete or PathfindStatus.Partial ? PathfindStatus.Error : status), epoch, -1);
+
+            var path = new List<Vector3>(r.Path.Count);
+            foreach (var w in r.Path)
+                path.Add(w.Position);
+            if (status == PathfindStatus.Partial)
+            {
+                // 最後一點是補上的原終點（走不到）；只有它一點時沒有可交的路徑。
+                path.RemoveAt(path.Count - 1);
+                if (path.Count == 0)
+                    return ([], (int)PathfindStatus.Error, epoch, -1);
+                if (range > 0 && Vector3.Distance(path[^1], to) <= range * 1.01f + 0.01f)
+                    status = PathfindStatus.WithinRange;
+            }
+            var last = path[^1];
+            return (path, (int)status, epoch, Vector2.Distance(new(last.X, last.Z), new(to.X, to.Z)));
+        }
+        catch (Exception ex) when (IsCancellation(ex))
+        {
+            return ([], (int)PathfindStatus.Cancelled, epoch, -1);
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Error($"[NavmeshManager] Nav.PathfindWithStatus 內部錯誤（{from} -> {to}）：{ex}");
+            return ([], (int)PathfindStatus.Error, epoch, -1);
+        }
+        finally
+        {
+            if (entry != null)
+                lock (_ownedPathfindsLock)
+                    _ownedPathfinds.Remove(entry);
+            linked?.Dispose();
+        }
+    }
+
+    // 工作鏈上的取消有兩種樣子：OperationCanceledException，或 t.Result 包出來的只含取消的 AggregateException。
+    private static bool IsCancellation(Exception ex)
+        => ex is OperationCanceledException
+        || ex is AggregateException agg && agg.Flatten().InnerExceptions is { Count: > 0 } inner && inner.All(e => e is OperationCanceledException);
+
+    /// <summary>IPC Nav.PathfindCancelOwned：只取消這個擁有者排隊或算路中的 Nav.PathfindWithStatus，回這次新取消的筆數。任何執行緒可呼叫。</summary>
+    public int CancelOwnedPathfinds(string? owner)
+    {
+        if (owner == null)
+            return 0;
+        List<OwnedPathfind>? hit = null;
+        lock (_ownedPathfindsLock)
+        {
+            foreach (var e in _ownedPathfinds)
+                if (e.Owner == owner && e.MarkCancelled())
+                    (hit ??= []).Add(e);
+        }
+        if (hit == null)
+            return 0;
+        // 鎖外取消：Cancel 會同步跑註冊的回呼。
+        foreach (var e in hit)
+        {
+            try
+            {
+                e.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 剛好算完、已釋放：結果照常交回。
+            }
+        }
+        Log($"Nav.PathfindCancelOwned({owner}): cancelled {hit.Count}");
+        return hit.Count;
     }
 
     /// <summary>

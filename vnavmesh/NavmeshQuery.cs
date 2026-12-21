@@ -192,6 +192,12 @@ public class NavmeshQuery
     /// <param name="CurrentLength">一般搜尋的路長；沒跑搜尋＝NaN。</param>
     public sealed record class HighRouteReport(bool Adopted, string Reason, float CruiseY, float Length, float CurrentLength, bool CurrentReached, double Ms);
 
+    /// <summary><see cref="PathfindMesh"/>／<see cref="PathfindVolume"/> 的結果分類。Partial＝最後一點是補上的原終點、走不到。</summary>
+    public enum PathOutcome { Complete, Partial, NoStartPoint, NoEndPoint, NoVolume, Failed }
+
+    /// <summary>上一次 <see cref="PathfindMesh"/>／<see cref="PathfindVolume"/> 的結果分類；同 <see cref="LastPath"/>，只在該次呼叫完成後、下一次開始前有效。</summary>
+    public PathOutcome LastOutcome { get; private set; }
+
     private VoxelPathfindTuning CurrentFlyTuning => FlyPathTuning
         ? new(FlyHeuristicWeight, FlyRaycastRange, FlyMaxSteps > 0 ? FlyMaxSteps : VoxelPathfind.MaxSteps)
         : VoxelPathfindTuning.Default;
@@ -381,6 +387,7 @@ public class NavmeshQuery
         if (startRef == 0 || endRef == 0)
         {
             Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {to} ({endRef:X}): failed to find polygon on a mesh");
+            LastOutcome = startRef == 0 ? PathOutcome.NoStartPoint : PathOutcome.NoEndPoint;
             return new();
         }
 
@@ -393,8 +400,10 @@ public class NavmeshQuery
         if (_lastPath.Count == 0)
         {
             Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {to} ({endRef:X}): failed to find path on mesh");
+            LastOutcome = PathOutcome.Failed;
             return new();
         }
+        var reached = !status.IsPartial() && goalRef == endRef;
         Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
         // In case of partial path, make sure the end point is clamped to the last polygon.
@@ -413,12 +422,14 @@ public class NavmeshQuery
                 ShortenOrExplain(startRef, goalRef, from, goal, pathFilter, useRaycast, range, status, straightPath, _lastPath, legacyTime, "一般尋路");
             var res = straightPath.Select(p => new Waypoint(p.pos.RecastToSystem(), GetAreaId(p.refs))).ToList();
             res.Add(new(endPos.RecastToSystem()));
+            LastOutcome = success.Failed() ? PathOutcome.Failed : reached ? PathOutcome.Complete : PathOutcome.Partial;
             return res;
         }
         else
         {
             var res = _lastPath.Select(r => new Waypoint(MeshQuery.GetAttachedNavMesh().GetPolyCenter(r).RecastToSystem(), GetAreaId(r))).ToList();
             res.Add(new(endPos.RecastToSystem()));
+            LastOutcome = reached ? PathOutcome.Complete : PathOutcome.Partial;
             return res;
         }
     }
@@ -519,6 +530,7 @@ public class NavmeshQuery
         if (VolumeQuery == null)
         {
             Service.Log.Error($"Nav volume was not built");
+            LastOutcome = PathOutcome.NoVolume;
             return new();
         }
 
@@ -528,10 +540,12 @@ public class NavmeshQuery
         if (startVoxel == VoxelMap.InvalidVoxel || endVoxel == VoxelMap.InvalidVoxel)
         {
             Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {to} ({endVoxel:X}): failed to find empty voxel");
+            LastOutcome = startVoxel == VoxelMap.InvalidVoxel ? PathOutcome.NoStartPoint : PathOutcome.NoEndPoint;
             return new();
         }
 
         LastHighRoute = null;
+        LastOutcome = PathOutcome.Complete; // 高空路線採用與一般搜尋到達都是完整；下面只有失敗與停在半路才改寫
         VoxelHighRoute.Route? high = null;
         var highMs = 0.0;
         if (FlyHighRoute)
@@ -553,6 +567,7 @@ public class NavmeshQuery
             if (high?.Outcome == VoxelHighRoute.Outcome.Ok)
                 return ToWaypoints(AdoptHighRoute(from, to, high, float.NaN, false, highMs), to);
             Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {to} ({endVoxel:X}): failed to find path on volume");
+            LastOutcome = PathOutcome.Failed;
             return new();
         }
         Service.Log.Debug($"Pathfind took {elapsed.TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
@@ -565,8 +580,14 @@ public class NavmeshQuery
                 return ToWaypoints(AdoptHighRoute(from, to, high, current, reached, highMs), to);
             RejectHighRoute(from, to, high, current, reached, highMs);
         }
-        if (FlyMeshFallback && !VolumeQuery.LastReached)
-            voxelPath = MeshFallback(startVoxel, endVoxel, from, to, useRaycast, voxelPath, cancel);
+        if (!VolumeQuery.LastReached)
+        {
+            var stopped = voxelPath;
+            if (FlyMeshFallback)
+                voxelPath = MeshFallback(startVoxel, endVoxel, from, to, useRaycast, voxelPath, cancel);
+            if (ReferenceEquals(voxelPath, stopped))
+                LastOutcome = PathOutcome.Partial;
+        }
         if (useStringPulling && FlyStringPull)
         {
             var pullStarted = System.Diagnostics.Stopwatch.GetTimestamp();

@@ -12,6 +12,7 @@ class IPCProvider : IDisposable
 {
     private List<Action> _disposeActions = new();
     private readonly FirstCallerRegistry _noProgressCallers = new();
+    private readonly FirstCallerRegistry _statusCallers = new();
 
     public IPCProvider(NavmeshManager navmeshManager, FollowPath followPath, AsyncMoveRequest move, MainWindow mainWindow, DTRProvider dtr)
     {
@@ -117,14 +118,36 @@ class IPCProvider : IDisposable
         // 🔴 跨插件契約：要改形狀就換新名字，不要同名改型別。舊版 vnavmesh 沒有這兩支 ⇒ 呼叫端要接住 IpcNotReadyError 當 0。
         RegisterFunc("Path.NoProgressMs", () =>
         {
-            NoteNoProgressCaller("Path.NoProgressMs", null);
+            NoteFirstCaller(_noProgressCallers, "Path.NoProgressMs", null);
             return followPath.NoProgressMs();
         });
         RegisterFunc("Path.NoProgressMsOwned", (string owner) =>
         {
             var o = AsyncMoveRequest.NormalizeOwner(owner);
-            NoteNoProgressCaller("Path.NoProgressMsOwned", o);
+            NoteFirstCaller(_noProgressCallers, "Path.NoProgressMsOwned", o);
             return followPath.NoProgressMsFor(o);
+        });
+
+        // -- 帶狀態的尋路、網格世代、只取消自己的尋路（舊端點一支都不改）----------------------------
+        // 🔴 跨插件契約：要改形狀就換新名字，不要同名改型別。舊版 vnavmesh 沒有這幾支＝IpcNotReadyError，呼叫端退回舊端點。
+        // 世代：每次發佈網格或清空（換區、重載、重建、卸載）加一；只增不減。高頻可讀、不擲。
+        RegisterFunc("Nav.MeshEpoch", () => navmeshManager.MeshEpoch);
+        // 回 (路徑, 狀態, 算的那一代, 最後一點到終點的水平距離)；狀態碼見 NavmeshManager.PathfindStatus。不擲例外。
+        RegisterFunc("Nav.PathfindWithStatus", (Vector3 from, Vector3 to, bool fly, float range, string owner, CancellationToken cancel) =>
+        {
+            var o = AsyncMoveRequest.NormalizeOwner(owner);
+            NoteFirstCaller(_statusCallers, "Nav.PathfindWithStatus", o);
+            return navmeshManager.QueryPathWithStatus(from, to, fly, range, o, cancel);
+        });
+        // 只取消該擁有者的 Nav.PathfindWithStatus；不碰 SimpleMove（用 Path.StopIfOwner）與已在走的路徑。null／空白回 0。
+        RegisterFunc("Nav.PathfindCancelOwned", (string owner) => navmeshManager.CancelOwnedPathfinds(AsyncMoveRequest.NormalizeOwner(owner)));
+        // 同 Path.MoveToOwned，但 epoch 不等於目前世代時不換路徑、回 false。呼叫端在框架執行緒呼叫時與換代沒有競態。
+        RegisterFunc("Path.MoveToOwnedIfEpoch", (List<Vector3> waypoints, bool fly, string owner, long epoch) =>
+        {
+            if (epoch != navmeshManager.MeshEpoch)
+                return false;
+            followPath.Move(waypoints, !fly, 0, AsyncMoveRequest.NormalizeOwner(owner));
+            return true;
         });
 
         RegisterFunc("Window.IsOpen", () => mainWindow.IsOpen);
@@ -142,15 +165,15 @@ class IPCProvider : IDisposable
         MovementLeases.ReleaseAll("vnavmesh 正在卸載");
     }
 
-    // 每個插件第一次用這兩支時記一行 Information（誰在用）。診斷失敗不能影響回傳值。
-    private void NoteNoProgressCaller(string endpoint, string? owner)
+    // 每個插件第一次用這個端點時記一行 Information（誰在用）。診斷失敗不能影響回傳值。
+    private static void NoteFirstCaller(FirstCallerRegistry registry, string endpoint, string? owner)
     {
         try
         {
-            if (!_noProgressCallers.ShouldIdentify(owner, Environment.TickCount64))
+            if (!registry.ShouldIdentify(owner, Environment.TickCount64))
                 return;
             var (plugin, asm) = StopLog.IdentifyCaller();
-            if (!_noProgressCallers.FirstUse(endpoint, plugin))
+            if (!registry.FirstUse(endpoint, plugin))
                 return;
             Service.Log.Information($"[IPC] 插件 {plugin} 開始使用 vnavmesh.{endpoint}（組件={asm}，擁有者={owner ?? "-"}）。每個插件只記這一次。");
         }
@@ -198,6 +221,13 @@ class IPCProvider : IDisposable
     private void RegisterFunc<TRet, T1, T2, T3, T4, T5>(string name, Func<T1, T2, T3, T4, T5, TRet> func)
     {
         var p = Service.PluginInterface.GetIpcProvider<T1, T2, T3, T4, T5, TRet>("vnavmesh." + name);
+        p.RegisterFunc(func);
+        _disposeActions.Add(p.UnregisterFunc);
+    }
+
+    private void RegisterFunc<TRet, T1, T2, T3, T4, T5, T6>(string name, Func<T1, T2, T3, T4, T5, T6, TRet> func)
+    {
+        var p = Service.PluginInterface.GetIpcProvider<T1, T2, T3, T4, T5, T6, TRet>("vnavmesh." + name);
         p.RegisterFunc(func);
         _disposeActions.Add(p.UnregisterFunc);
     }
