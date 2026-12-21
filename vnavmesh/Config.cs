@@ -44,6 +44,8 @@ public class Config
     public bool RetryOnStuck = true;
     public float RandomnessMultiplier = 1f;
     public int BuildMaxCores = 1;
+    // 只刪現版永遠不會讀的快取檔（判準見 MeshCacheCleanup），所以預設開。
+    public bool AutoCleanMeshCache = true;
 
     // 使用者停用的自訂捷徑（鍵＝territory + 兩端座標，見 CustomLinkTracker.MakeKey）；
     // 預設全開（空集合）。⚠️ 執行緒約定：網格建置（背景執行緒）只讀取這個欄位的參考；

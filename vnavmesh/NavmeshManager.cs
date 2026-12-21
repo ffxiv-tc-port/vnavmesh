@@ -168,15 +168,71 @@ public sealed class NavmeshManager : IDisposable
 
         // prepare a task with correct task scheduler that other tasks can be chained off
         _lastLoadQueryTask = Service.Framework.Run(() => Log("Tasks kicked off"));
+
+        // 延後開始：載入時讓第一張網格先讀快取／建置，避免搶磁碟。
+        if (Service.Config.AutoCleanMeshCache)
+            StartCacheCleanup(automatic: true, TimeSpan.FromMinutes(1));
     }
 
     public void Dispose()
     {
         Log("Disposing");
+        _cleanupCts.Cancel(); // 刻意不 Dispose：清理工作可能還在讀 Token
         ClearState();
     }
 
-    public const string MeshCacheExtension = ".navmesh";
+    public const string MeshCacheExtension = MeshCacheCleanup.Extension;
+
+    // 正在讀或寫的快取檔名（含副檔名），清理時跳過；空字串＝沒有。任何執行緒用 Volatile 讀寫。
+    private string _activeCacheFileName = "";
+    private readonly CancellationTokenSource _cleanupCts = new();
+    private int _cleanupRunning;
+    private MeshCacheCleanup.Result? _lastCleanup;
+
+    /// <summary>最近一次「清理用不到的快取」的結果；null＝這次載入還沒跑過（或之後被全部清除）。</summary>
+    internal MeshCacheCleanup.Result? LastCacheCleanup => Volatile.Read(ref _lastCleanup);
+    public bool CacheCleanupRunning => Volatile.Read(ref _cleanupRunning) != 0;
+
+    // 契約：任何執行緒可呼叫、不擲例外；已有一次在跑就回 false。檔案 I/O 全在執行緒池，卸載時取消。
+    public bool StartCacheCleanup(bool automatic, TimeSpan delay)
+    {
+        if (Interlocked.CompareExchange(ref _cleanupRunning, 1, 0) != 0)
+            return false;
+        var token = _cleanupCts.Token;
+        var cacheDir = _cacheDir;
+        var gameVersion = _gameVersion;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                var r = MeshCacheCleanup.Run(MeshCacheCleanup.EnumerateCacheFiles(cacheDir),
+                    name => string.Equals(name, Volatile.Read(ref _activeCacheFileName), StringComparison.OrdinalIgnoreCase),
+                    Navmesh.Magic, Navmesh.Version, gameVersion, token);
+                Volatile.Write(ref _lastCleanup, r);
+                Service.Log.Information($"[NavmeshManager] {(automatic ? "自動" : "手動")}清理用不到的導航網格快取：刪除 {r.Deleted} 個 {MeshCacheExtension} 檔（{r.DeletedBytes / 1048576.0:f1} MB；舊檔名格式 {r.OldKeyFormat}、舊快取格式 {r.OldFormatVersion}、其他遊戲版本 {r.OtherGameVersion}），{r.Failed} 個刪不掉已保留；剩 {r.RemainingFiles} 個（{r.RemainingBytes / 1048576.0:f1} MB）。");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    Service.Log.Information($"[NavmeshManager] 清理導航網格快取失敗（{ex.GetType().Name}: {ex.Message}），這次沒清完；快取照常使用。");
+                }
+                catch (Exception)
+                {
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _cleanupRunning, 0);
+            }
+        });
+        return true;
+    }
 
     // 契約：只看快取目錄最上層、副檔名正好是 .navmesh 的檔；不遞迴、不碰其他檔。任何執行緒可呼叫，失敗回 (0, 0)。
     public (int Files, long Bytes) CountMeshCacheFiles()
@@ -228,18 +284,12 @@ public sealed class NavmeshManager : IDisposable
                 Service.Log.Debug($"[NavmeshManager] 清除網格快取：{f.Name} 刪不掉（{ex.GetType().Name}: {ex.Message}）");
             }
         }
+        Volatile.Write(ref _lastCleanup, null); // 舊的剩餘數已不準
         Service.Log.Information($"[NavmeshManager] 使用者清除網格快取：刪除 {deleted} 個 {MeshCacheExtension} 檔（{bytes / 1048576.0:f1} MB），{failed} 個刪不掉（使用中）已保留；各區域下次載入時重新建置。");
         return (deleted, failed, bytes);
     }
 
-    private IEnumerable<FileInfo> MeshCacheFiles()
-    {
-        var dir = new DirectoryInfo(_cacheDir.FullName);
-        if (!dir.Exists)
-            return [];
-        return dir.EnumerateFiles("*" + MeshCacheExtension, SearchOption.TopDirectoryOnly)
-            .Where(f => string.Equals(f.Extension, MeshCacheExtension, StringComparison.OrdinalIgnoreCase));
-    }
+    private IEnumerable<FileInfo> MeshCacheFiles() => MeshCacheCleanup.EnumerateCacheFiles(_cacheDir);
 
     public void Update()
     {
@@ -329,7 +379,16 @@ public sealed class NavmeshManager : IDisposable
                 }
 
                 Log($"Kicking off build for '{cacheKey}' (reload={allowLoadFromCache})");
-                var navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, progress, cancel), cancel);
+                Volatile.Write(ref _activeCacheFileName, cacheKey + MeshCacheExtension);
+                Navmesh navmesh;
+                try
+                {
+                    navmesh = await Task.Run(() => BuildNavmesh(scene, cacheKey, allowLoadFromCache, progress, cancel), cancel);
+                }
+                finally
+                {
+                    Volatile.Write(ref _activeCacheFileName, "");
+                }
                 // 已作廢的一代不發佈：發佈會觸發 OnNavmeshChanged，而排在後面的清除會再發佈一次 null。
                 if (cancel.IsCancellationRequested)
                 {

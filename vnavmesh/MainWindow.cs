@@ -100,6 +100,35 @@ public class MainWindow : Window, IDisposable
     private void DrawMeshCacheSection()
     {
         ImGui.Separator();
+        if (ImGui.Checkbox("Automatically delete unused navmesh cache files".Loc(), ref Service.Config.AutoCleanMeshCache))
+            Service.Config.NotifyModified();
+        ImGuiComponents.HelpMarker("Shortly after the plugin loads, deletes the cache files that this version will never read again: files named in an old format, and files written in an older cache format or for a different game version. Files that may still be used are kept, and nothing outside the cache folder is touched.".Loc());
+
+        var last = _manager.LastCacheCleanup;
+        if (last == null)
+        {
+            ImGui.TextUnformatted("Navmesh cache size: ?".Loc());
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Counted when unused cache files are cleaned up: about a minute after the plugin loads if automatic deletion is on, or when you press the button below.".Loc());
+        }
+        else
+        {
+            ImGui.TextUnformatted("Navmesh cache: ?? files (?? MB). Last cleanup deleted ?? unused files (?? MB).".Loc(last.RemainingFiles, $"{last.RemainingBytes / 1048576.0:f1}", last.Deleted, $"{last.DeletedBytes / 1048576.0:f1}"));
+            if (last.Failed > 0)
+            {
+                ImGui.SameLine();
+                ImGui.TextDisabled("?? files are in use and were left as they are.".Loc(last.Failed));
+            }
+        }
+        if (_manager.CacheCleanupRunning)
+        {
+            ImGui.TextDisabled("Cleaning up navmesh cache...".Loc());
+        }
+        else if (ImGui.Button("Delete unused cache files".Loc()))
+        {
+            _manager.StartCacheCleanup(automatic: false, TimeSpan.Zero);
+        }
+
         var busy = _clearCacheTask is { IsCompleted: false };
         if (busy)
         {
