@@ -18,6 +18,7 @@ public class SceneDefinition
 {
     public uint TerritoryID;
     public uint CFCID;
+    public byte HousingDivision; // 住宅分區（0＝不分區）；由建置端從目前區域鍵抄入，只參與快取鍵
     public SortedSet<uint> FestivalLayers = new();
     public List<uint> ZoneSGs = new();
     public List<string> Terrains = new();

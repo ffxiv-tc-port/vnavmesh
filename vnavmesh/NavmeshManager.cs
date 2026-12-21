@@ -1,4 +1,5 @@
 ﻿using Dalamud.Game.ClientState.Conditions;
+using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision.Math;
 using Navmesh.Movement;
@@ -31,6 +32,9 @@ public sealed class NavmeshManager : IDisposable
 
     // 只給 log 顯示的中文區域名，與 _currentKey 一起換；不參與任何比對。
     private string _currentZoneLabel = "";
+
+    // 目前區域鍵裡的住宅分區（0＝不分區），與 _currentKey 一起換；只在框架執行緒讀寫，建置時抄進 SceneDefinition 組快取鍵。
+    private byte _currentDivision;
 
     /// <summary>
     /// 同一代的導航網格與查詢物件，<b>永遠成對</b>。
@@ -242,7 +246,7 @@ public sealed class NavmeshManager : IDisposable
         CosmicProgress.Update(); // 主執行緒；見 CosmicProgress 的執行緒約定
         ReportPathfindStall();
 
-        var curKey = GetCurrentKey(out var curTerritory);
+        var curKey = GetCurrentKey(out var curTerritory, out var curDivision);
         var prevKey = CurrentKey;
         if (curKey != prevKey)
         {
@@ -256,6 +260,7 @@ public sealed class NavmeshManager : IDisposable
             Log($"Starting transition from '{prevKey}' to '{curKey}'");
             Volatile.Write(ref _currentZoneLabel, curKey.Length > 0 ? ZoneLogLabel(curTerritory) : "");
             Volatile.Write(ref _currentKey, curKey);
+            _currentDivision = curKey.Length > 0 ? curDivision : (byte)0;
             Reload(true);
             // mesh load is now in progress
         }
@@ -306,6 +311,7 @@ public sealed class NavmeshManager : IDisposable
                 {
                     var scene = new SceneDefinition();
                     scene.FillFromActiveLayout();
+                    scene.HousingDivision = _currentDivision;
                     var cacheKey = GetCacheKey(scene);
                     return (cacheKey, scene);
                 }, cancel);
@@ -620,9 +626,10 @@ public sealed class NavmeshManager : IDisposable
     }
 
     // if non-empty string is returned, active layout is ready（territoryId 只在回非空字串時有意義）
-    private unsafe string GetCurrentKey(out uint territoryId)
+    private unsafe string GetCurrentKey(out uint territoryId, out byte division)
     {
         territoryId = 0;
+        division = 0;
         // LayoutWorld legitimately returns null (title screen / between zones); LayoutWorldOrNull() also
         // returns null instead of throwing when its signature failed to resolve (and reports that once).
         // An empty key is the established "nothing loaded" value here. Runs every frame, so no logging.
@@ -641,8 +648,13 @@ public sealed class NavmeshManager : IDisposable
         // 輸入與上一次相同就回上一次組好的字串。共享群組照樣每幀問遊戲函式一次（任務進度改變地形要當幀看得到）。
         var festivals = MemoryMarshal.Cast<FFXIVClientStructs.FFXIV.Client.Game.GameMain.Festival, ulong>(layout->ActiveFestivals);
         var memo = _keyMemo;
+        var housing = memo != null && memo.Territory == territoryId ? memo.Housing : IsHousingWard(territoryId);
+        if (!housing)
+            ResetHousingWait();
+        else if (!TryGetHousingDivision(layout, out division))
+            return "";
         var sgsCount = -1;
-        if (memo != null && memo.Territory == territoryId && memo.FilterKey == filterKey && memo.Festivals01 == festivals[0] && memo.Festivals23 == festivals[1])
+        if (memo != null && memo.Territory == territoryId && memo.Division == division && memo.FilterKey == filterKey && memo.Festivals01 == festivals[0] && memo.Festivals23 == festivals[1])
         {
             if (memo.Sgs == null)
                 return memo.Key;
@@ -652,15 +664,96 @@ public sealed class NavmeshManager : IDisposable
         }
 
         var key = BuildCurrentKey(layout, territoryId, filterKey, sgsCount, out var sgs);
-        _keyMemo = new(territoryId, filterKey, festivals[0], festivals[1], sgs, key);
+        if (key.Length > 0 && division != 0)
+            key += $"//div{division}";
+        _keyMemo = new(territoryId, housing, division, filterKey, festivals[0], festivals[1], sgs, key);
         return key;
     }
 
-    // 區域鍵是「區域、篩選鍵、四格節慶、各共享群組狀態」的純函式（TerritoryType／ZoneSharedGroup 表在執行期不變）。
+    // 住宅區的原區域與擴建區是同一個 TerritoryType（同一個 Bg），兩邊相距約 700 米、各自載入自己的配置 ⇒ 網格要分開存。
+    private static bool IsHousingWard(uint territoryId)
+        => Service.LuminaRow<Lumina.Excel.Sheets.TerritoryType>(territoryId)?.TerritoryIntendedUse.RowId == 13;
+
+    // 0＝不分區（照舊用一個鍵）：位址解不出來時退回改版前的行為，不讓住宅區整個沒網格。
+    internal static unsafe byte CurrentHousingDivision()
+    {
+        if (!HousingDivisionResolved)
+        {
+            FeatureHealth.Report("housing.division",
+                "Housing wards: cannot tell whether you are in the subdivision (usually right after a game update); the subdivision shares one navmesh with the main area as before.",
+                "[NavmeshManager] HousingManager 的分區位址解不出來（遊戲改版後常見）：住宅區的擴建區照舊與原區域共用同一份導航網格，"
+              + "在擴建區可能走不到。請等待插件更新，並連同這一行回報。");
+            return 0;
+        }
+        var hm = HousingManager.Instance();
+        return hm != null ? hm->GetCurrentDivision() : (byte)0;
+    }
+
+    private static unsafe bool HousingDivisionResolved
+        => HousingManager.Addresses.Instance.Value != 0 && HousingManager.MemberFunctionPointers.GetCurrentDivision != null;
+
+    private const long HousingWaitLimitMs = 15000;
+    private long _housingWaitSince; // 0＝沒在等；與 _housingWaitLogged 都只在框架執行緒讀寫
+    private bool _housingWaitLogged;
+
+    /// <summary>
+    /// false＝住宅區配置還在換分區，這一幀回空鍵（＝沒有網格，與換區中相同）。
+    /// 等超過 <see cref="HousingWaitLimitMs"/> 就放棄等、回 true 且 division＝0（改版前的單一鍵），保證不會永遠沒網格。
+    /// </summary>
+    private unsafe bool TryGetHousingDivision(LayoutManager* layout, out byte division)
+    {
+        division = 0;
+        if (Service.Condition[ConditionFlag.BetweenAreas] || Service.Condition[ConditionFlag.BetweenAreas51])
+        {
+            ResetHousingWait(); // 換分區的淡出淡入有遊戲自己的上界，不計入等待
+            return false;
+        }
+
+        division = CurrentHousingDivision();
+        if (division == 0 && !HousingDivisionResolved)
+            return true;
+
+        // 配置還沒串流到玩家所在的那一區時，建出來的會是另一區的網格。
+        var ready = division != 0;
+        if (ready && Service.ObjectTable.LocalPlayer is { } player)
+        {
+            var origin = layout->LastUpdatedStreamingOrigin;
+            ready = origin == Vector3.Zero || Vector3.DistanceSquared(origin, player.Position) <= 400f * 400f;
+        }
+        if (ready)
+        {
+            ResetHousingWait();
+            return true;
+        }
+
+        var now = Environment.TickCount64;
+        if (_housingWaitSince == 0)
+            _housingWaitSince = now;
+        if (now - _housingWaitSince < HousingWaitLimitMs)
+            return false;
+
+        if (!_housingWaitLogged)
+        {
+            _housingWaitLogged = true;
+            Service.Log.Information($"[NavmeshManager] 住宅區等場景配置換到目前所在區域超過 {HousingWaitLimitMs / 1000} 秒（分區={division}，1＝原區域、2＝擴建區），改用不分區的導航網格；在擴建區可能走不到，請連同這一行回報。");
+        }
+        division = 0;
+        return true;
+    }
+
+    private void ResetHousingWait()
+    {
+        _housingWaitSince = 0;
+        _housingWaitLogged = false;
+    }
+
+    // 區域鍵是「區域、住宅分區、篩選鍵、四格節慶、各共享群組狀態」的純函式（TerritoryType／ZoneSharedGroup 表在執行期不變）。
     // 只在框架執行緒讀寫。Sgs 為 null＝這組輸入在問共享群組之前就回空字串。
-    private sealed class KeyMemo(uint territory, uint filterKey, ulong festivals01, ulong festivals23, uint[]? sgs, string key)
+    private sealed class KeyMemo(uint territory, bool housing, byte division, uint filterKey, ulong festivals01, ulong festivals23, uint[]? sgs, string key)
     {
         public readonly uint Territory = territory;
+        public readonly bool Housing = housing;
+        public readonly byte Division = division;
         public readonly uint FilterKey = filterKey;
         public readonly ulong Festivals01 = festivals01;
         public readonly ulong Festivals23 = festivals23;
@@ -716,7 +809,12 @@ public sealed class NavmeshManager : IDisposable
         if (string.IsNullOrEmpty(terrRow?.Bg.ToString()))
             return "";
 
-        return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{HexNumbers(scene.FestivalLayers)}__{CacheKeySharedGroupPart(scene)}";
+        // 排隊期間換了分區：配置已不是這個分區的，中止並讓 Update 依新分區重來（不把別區的網格存成這區的快取）。
+        if (scene.HousingDivision != 0 && CurrentHousingDivision() != scene.HousingDivision)
+            return "";
+
+        var divisionPart = scene.HousingDivision != 0 ? $"__div{scene.HousingDivision}" : "";
+        return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{HexNumbers(scene.FestivalLayers)}__{CacheKeySharedGroupPart(scene)}{divisionPart}";
     }
 
     private static string HexNumbers<T>(IEnumerable<T> nums) where T : INumber<T> => string.Join('.', nums.Select(n => n.ToString("X", CultureInfo.InvariantCulture)));
