@@ -39,7 +39,7 @@ public class AsyncMoveRequest : IDisposable
     private QueuedRequest? _queued;
 
     /// <summary>算路中的那一筆（StartMove 寫、Update 收完清掉，MoveTo 從呼叫端執行緒讀；參考指派是原子的）。Start＝送出時的角色位置。</summary>
-    private sealed class PendingRequest(Vector3 dest, bool fly, float range, Vector3 start, long cancelGeneration, string? owner, CancellationTokenSource cts)
+    private sealed class PendingRequest(Vector3 dest, bool fly, float range, Vector3 start, long cancelGeneration, string? owner, CancellationTokenSource cts, object? replacesPath)
     {
         public readonly Vector3 Dest = dest;
         public readonly bool Fly = fly;
@@ -49,6 +49,8 @@ public class AsyncMoveRequest : IDisposable
         public readonly string? Owner = owner;
         /// <summary>這一筆自己的 token 來源：擁有者取消只取消它，不碰後來接手的別筆。</summary>
         public readonly CancellationTokenSource Cts = cts;
+        /// <summary>非 null＝卡住自動重算：結果只在 FollowPath 目前路徑仍是這一條時換上（見 FollowPath.MoveReplacing）。</summary>
+        public readonly object? ReplacesPath = replacesPath;
         private int _cancelledByOwner;
         public bool CancelledByOwner => Volatile.Read(ref _cancelledByOwner) != 0;
         /// <summary>回 true＝這次呼叫才把它標成取消（任何執行緒）。</summary>
@@ -181,10 +183,30 @@ public class AsyncMoveRequest : IDisposable
 
             MoveTo(dest, fly, range, owner);
         };
+        _follow.OnStuckRepath += OnStuckRepath;
+    }
+
+    // 框架執行緒（FollowPath.Update）。已有算路或排隊中的請求＝那一筆會換掉路徑，這次不算。
+    private void OnStuckRepath(Vector3 dest, bool fly, float range, string? owner, object replaces)
+    {
+        if (_pendingTask != null || Volatile.Read(ref _queued) != null)
+        {
+            Service.Log.Information("[卡住重算] 已有移動請求在算路或排隊，這次不另外重算。");
+            return;
+        }
+        try
+        {
+            StartMove(dest, fly, range, _manager.PathfindCancelGeneration, owner, replaces);
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Information($"[卡住重算] 送出重算失敗（導航網格可能尚未載入），路徑照舊：{ex.Message}");
+        }
     }
 
     public void Dispose()
     {
+        _follow.OnStuckRepath -= OnStuckRepath;
         // 卸載途中不要再接手任何排隊的請求。
         Volatile.Write(ref _queued, null);
         Volatile.Write(ref _pendingRequest, null);
@@ -245,10 +267,23 @@ public class AsyncMoveRequest : IDisposable
                     var path = _pendingTask.Result;
                     Service.Log.Information($"Pathfinding complete");
                     NoteUpwardJumps(path);
-                    _follow.Move(path, !_pendingFly, _pendingDestRange, pending?.Owner);
+                    if (pending?.ReplacesPath is { } replaces)
+                    {
+                        if (!_follow.MoveReplacing(replaces, path))
+                            Service.Log.Information($"[卡住重算] 新路線算好時原路徑已被停止或換掉（Path.Stop、Path.MoveTo、新的移動請求或讓位接續），丟掉這次結果（終點 {pending.Dest:f2}）。");
+                    }
+                    else
+                    {
+                        _follow.Move(path, !_pendingFly, _pendingDestRange, pending?.Owner, replannable: true);
+                    }
                     // 呼叫端執行緒的 CancelIfOwner 可能落在上面的檢查與 Move 之間：它先標旗標再清路徑，所以這裡重看一次就不會漏。
                     if (pending is { CancelledByOwner: true, Owner: { } owner })
                         _follow.StopIfOwner(owner);
+                }
+                catch (Exception ex) when (pending?.ReplacesPath != null)
+                {
+                    // 重算失敗不進聊天視窗：原路徑還在走，使用者沒有要處理的事。
+                    Service.Log.Information($"[卡住重算] 從目前位置找不到路（{ex.GetBaseException().Message}），路徑照舊。");
                 }
                 catch (Exception ex)
                 {
@@ -318,7 +353,8 @@ public class AsyncMoveRequest : IDisposable
         if (_pendingTask != null)
         {
             var pending = Volatile.Read(ref _pendingRequest);
-            if (pending != null && !pending.CancelledByOwner && SameOwner(pending.Owner, owner) && IsSameRequest(pending, dest, fly, range))
+            // 卡住重算那一筆不併：它的結果可能被丟掉（原路徑已被換掉），併進去的請求就跟著消失。
+            if (pending != null && pending.ReplacesPath == null && !pending.CancelledByOwner && SameOwner(pending.Owner, owner) && IsSameRequest(pending, dest, fly, range))
             {
                 Volatile.Write(ref _queued, new QueuedRequest(dest, fly, range, generation, owner, pending));
                 NoteDuplicate(dest, fly);
@@ -359,7 +395,7 @@ public class AsyncMoveRequest : IDisposable
         return StartMove(dest, fly, range, generation, owner);
     }
 
-    private bool StartMove(Vector3 dest, bool fly, float range, long cancelGeneration, string? owner)
+    private bool StartMove(Vector3 dest, bool fly, float range, long cancelGeneration, string? owner, object? replacesPath = null)
     {
         var toleranceStr = range > 0 ? $" within {range}y" : "";
 
@@ -368,7 +404,7 @@ public class AsyncMoveRequest : IDisposable
         _pendingCts = cts;
         var start = CurrentPlayerPosition();
         // 先寫請求再寫工作：MoveTo 看到工作時就讀得到它屬於哪個終點。
-        Volatile.Write(ref _pendingRequest, new PendingRequest(dest, fly, range, start, cancelGeneration, owner, cts));
+        Volatile.Write(ref _pendingRequest, new PendingRequest(dest, fly, range, start, cancelGeneration, owner, cts, replacesPath));
         try
         {
             _pendingTask = _manager.QueryPath(start, dest, fly, range, cts.Token, allowUpwardJumps: Service.Config.UpwardJumpLinks);

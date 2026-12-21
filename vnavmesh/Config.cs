@@ -68,6 +68,8 @@ public class Config
 
     // 向上跳躍連結（UpwardJumpLinks）：網格多產生跳上矮台的連結，只有 SimpleMove 會走；改了會重載網格（另存快取）。
     public bool UpwardJumpLinks;
+    // 卡住自動重算（FollowPath.StepStuckRepath）：只對 SimpleMove 自己算的路徑；預設關＝行為不變。
+    public bool AutoRepathOnStuck;
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -193,6 +195,7 @@ public class Config
             NotifyModified();
         if (ImGui.Checkbox("Stop pathing when stuck".Loc(), ref StopOnStuck))
             NotifyModified();
+        CheckboxWithHelp("Re-plan from here when stuck".Loc(), ref AutoRepathOnStuck, "When a move-to route (SimpleMove, including other plugins that use it) makes no progress for 2.5 seconds, a new route is planned from where you are; the old route keeps going until the new one is ready. At most 3 times for the same destination, then it gives up and the route stays as it is. Routes sent by other plugins with Path.MoveTo are never re-planned. If \"Stop pathing when stuck\" is on, it stops the route first and this does nothing. Off = unchanged.".Loc());
 
         SliderIntWithHelp("Max cores used during mesh build".Loc(), ref BuildMaxCores, -8, realMaxCores, "0 = use all available; positive number = use that many cores; negative number = leave that many cores idle".Loc());
 

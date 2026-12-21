@@ -82,26 +82,29 @@ public class FollowPath : IDisposable
     /// </summary>
     private sealed class PathSnapshot : IReadOnlyList<Waypoint>
     {
-        public static readonly PathSnapshot Empty = new([], 0, null);
+        public static readonly PathSnapshot Empty = new([], 0, null, false);
 
         public readonly Waypoint[] All;
         public readonly int Consumed;
         /// <summary>送這條路徑的擁有者（帶 owner 的 IPC 端點給的字串）；null＝沒有擁有者（舊端點、指令、內部）。消耗路徑點與接續都沿用。</summary>
         public readonly string? Owner;
+        /// <summary>SimpleMove 自己算的路徑（卡住自動重算只對它做）；Path.MoveTo 送來的是呼叫端自己的路線，不重算。消耗路徑點與接續都沿用。</summary>
+        public readonly bool Replannable;
 
-        private PathSnapshot(Waypoint[] all, int consumed, string? owner)
+        private PathSnapshot(Waypoint[] all, int consumed, string? owner, bool replannable)
         {
             All = all;
             Consumed = consumed;
             Owner = owner;
+            Replannable = replannable;
         }
 
-        public static PathSnapshot Create(List<Waypoint> waypoints, string? owner)
-            => waypoints.Count == 0 ? Empty : new([.. waypoints], 0, owner);
+        public static PathSnapshot Create(List<Waypoint> waypoints, string? owner, bool replannable)
+            => waypoints.Count == 0 ? Empty : new([.. waypoints], 0, owner, replannable);
 
         /// <summary>直接接手 <paramref name="all"/>（呼叫端之後不可再改它）。</summary>
-        public static PathSnapshot FromArray(Waypoint[] all, string? owner)
-            => all.Length == 0 ? Empty : new(all, 0, owner);
+        public static PathSnapshot FromArray(Waypoint[] all, string? owner, bool replannable)
+            => all.Length == 0 ? Empty : new(all, 0, owner, replannable);
 
         public int Count => All.Length - Consumed;
 
@@ -112,7 +115,7 @@ public class FollowPath : IDisposable
         public Waypoint Last => All[^1];
 
         /// <summary>吃掉隊首一個點。</summary>
-        public PathSnapshot Advance() => Consumed + 1 >= All.Length ? Empty : new(All, Consumed + 1, Owner);
+        public PathSnapshot Advance() => Consumed + 1 >= All.Length ? Empty : new(All, Consumed + 1, Owner, Replannable);
 
         public List<Vector3> Positions()
         {
@@ -165,6 +168,13 @@ public class FollowPath : IDisposable
 
     /// <summary>參數：終點、是否飛行、終點容許距離、原路徑的擁有者（重試沿用）。</summary>
     public event Action<Vector3, bool, float, string?>? OnStuck;
+
+    /// <summary>
+    /// 卡住自動重算（框架執行緒）。參數：終點、是否飛行、終點容許距離、擁有者、要替換的路徑識別（交給 <see cref="MoveReplacing"/>）。
+    /// 路徑不先停：新路線算好之前照走舊的，Path.IsRunning 不會中途變 false。
+    /// </summary>
+    public event Action<Vector3, bool, float, string?, object>? OnStuckRepath;
+    private readonly StuckRepathGate _repathGate = new(); // 只在框架執行緒讀寫
 
     // -- 手動移動時讓位（租約選項，見 InputYieldGate）------------------------------
     // 以下全部只在框架執行緒讀寫，除了 _yieldingToInput（IPC Path.IsYieldingToInput 從呼叫端執行緒讀）。
@@ -320,6 +330,7 @@ public class FollowPath : IDisposable
         {
             if (InputYieldActive)
                 EndInputYield("路徑已清空（抵達終點、被停止或換區）");
+            _repathGate.Reset();
             posPreviousFrame = player.Position;
             _movement.Enabled = _camera.Enabled = false;
             _camera.SpeedH = _camera.SpeedV = default;
@@ -385,6 +396,11 @@ public class FollowPath : IDisposable
                     return;
                 }
             }
+
+            if (Service.Config.AutoRepathOnStuck && path.Replannable)
+                StepStuckRepath(path, player.Position);
+            else
+                _repathGate.Reset();
 
             if (IgnoreDeltaY && _movement.Enabled && path.Consumed > 0 && path.All[path.Consumed - 1].Type == Navmesh.AreaId.UpwardJump)
                 TryUpwardJump(path, player.Position);
@@ -710,7 +726,7 @@ public class FollowPath : IDisposable
         var all = new Waypoint[prefix.Length + current.All.Length - from];
         prefix.CopyTo(all, 0);
         Array.Copy(current.All, from, all, prefix.Length, current.All.Length - from);
-        Interlocked.CompareExchange(ref _path, PathSnapshot.FromArray(all, current.Owner), current);
+        Interlocked.CompareExchange(ref _path, PathSnapshot.FromArray(all, current.Owner, current.Replannable), current);
     }
 
     private void CancelRejoin()
@@ -973,6 +989,48 @@ public class FollowPath : IDisposable
           + $"目前位置 {playerPos:f1}，終點 {dest:f1}，剩餘 {path.Count} 個路徑點。"
           + $"⇒ 這不是尋路壞掉：路徑算好了、Path.IsRunning 也回 true，純粹是移動被壓住。");
     }
+    // 讓位、移動被壓住、轉場時 NoProgressMs 本來就是 0，不會觸發；StopOnStuck 開著時它先停掉路徑，這裡就走不到。
+    private void StepStuckRepath(PathSnapshot path, Vector3 playerPos)
+    {
+        var noProgress = NoProgressMsCore(path);
+        var dest = path.Last.Position;
+        switch (_repathGate.Step(Environment.TickCount64, noProgress, dest))
+        {
+            case StuckRepathGate.Decision.Repath:
+                Service.Log.Information($"[卡住重算] {noProgress / 1000f:f1} 秒沒有進展，第 {_repathGate.Attempts}/{StuckRepathGate.MaxAttempts} 次從目前位置 {playerPos:f1} 重算到終點 {dest:f1}（剩 {path.Count} 個路徑點；新路線算好前照走舊的）。");
+                OnStuckRepath?.Invoke(dest, !IgnoreDeltaY, DestinationTolerance, path.Owner, path.All);
+                break;
+            case StuckRepathGate.Decision.Exhausted:
+                Service.Log.Information($"[卡住重算] 已重算 {StuckRepathGate.MaxAttempts} 次仍沒有進展，這條路線不再重算；路徑照舊保留，交給卡住診斷。目前位置 {playerPos:f1}，終點 {dest:f1}。");
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 卡住重算的結果：目前路徑還是 <paramref name="replaces"/>（同一個陣列）才換上，回是否換上了。
+    /// 期間被 Path.Stop、Path.MoveTo、新的 SimpleMove 或讓位接續換掉＝丟掉結果，免得停掉的路徑又動起來。框架執行緒。
+    /// </summary>
+    public bool MoveReplacing(object replaces, List<Waypoint> waypoints)
+    {
+        if (waypoints.Count == 0)
+            return false;
+        while (true)
+        {
+            var current = Volatile.Read(ref _path);
+            if (current.Count == 0 || !ReferenceEquals(current.All, replaces))
+                return false;
+            // 同 Move：重設與時戳寫在發佈之前。CAS 失敗時多做的重設只落在別人剛換上（也會自己重設）或已清空的路徑上。
+            ResetClientPathWait();
+            ResetStuckWatch();
+            _pathFrames = 0;
+            Volatile.Write(ref _pathStartTimestamp, System.Diagnostics.Stopwatch.GetTimestamp());
+            var next = PathSnapshot.Create(waypoints, current.Owner, true);
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _path, next, current), current))
+                return true;
+            // 別的執行緒剛清空或整份換掉：重讀後上面的判斷就回 false
+        }
+    }
+
     // 隊首是向上跳躍連結的落點（起跳點剛被消耗）：跑到起跳距離內就跳。已經在上面、空中、潛水時不跳。
     private void TryUpwardJump(PathSnapshot path, Vector3 playerPos)
     {
@@ -1039,7 +1097,8 @@ public class FollowPath : IDisposable
         => Move(waypoints.Select(w => new Waypoint(w)).ToList(), ignoreDeltaY, destTolerance, owner);
 
     /// <param name="owner">null＝沒有擁有者（舊端點、指令、內部）；只有 <see cref="StopIfOwner"/> 看它，其他行為與擁有者無關。</param>
-    public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, string? owner = null)
+    /// <param name="replannable">true＝SimpleMove 自己算的路徑（設定開著時卡住會自動重算）。</param>
+    public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, string? owner = null, bool replannable = false)
     {
         UpdateSharedState(true);
         ResetClientPathWait();
@@ -1058,7 +1117,7 @@ public class FollowPath : IDisposable
         // 🔴 兩個參數必須寫在發佈之前：讀到新路徑的框架執行緒才保證讀到新值（否則上一筆的終點容許距離可能當幀清掉新路徑）。
         IgnoreDeltaY = ignoreDeltaY;
         DestinationTolerance = destTolerance;
-        Volatile.Write(ref _path, PathSnapshot.Create(waypoints, owner));
+        Volatile.Write(ref _path, PathSnapshot.Create(waypoints, owner, replannable));
     }
 
     private void OnNavmeshChanged(Navmesh? navmesh, NavmeshQuery? query)
