@@ -16,6 +16,10 @@ public class Config
     public bool AutoLoadNavmesh = true;
     public bool EnableDTR = true;
     public bool ShowQueryStatusInDTR = true;
+    // 資訊列點擊動作（DTRProvider）；預設＝以前的行為（左右鍵都開關主視窗）。
+    public DtrClickAction DtrLeftClickIdle = DtrClickAction.ToggleMainWindow;
+    public DtrClickAction DtrLeftClickMoving = DtrClickAction.ToggleMainWindow;
+    public DtrClickAction DtrRightClick = DtrClickAction.ToggleMainWindow;
     public bool AlignCameraToMovement;
     public float AlignCameraHeight = -15;
     public bool ShowWaypoints;
@@ -138,6 +142,12 @@ public class Config
         DrawIPCOverrideMarker(nameof(EnableDTR));
         if (ImGui.Checkbox("Show detailed query status in DTR".Loc(), ref ShowQueryStatusInDTR))
             NotifyModified();
+        using (ImRaii.PushIndent())
+        {
+            DtrActionCombo("DTR left click (not moving)".Loc(), ref DtrLeftClickIdle);
+            DtrActionCombo("DTR left click (while moving)".Loc(), ref DtrLeftClickMoving);
+            DtrActionCombo("DTR right click".Loc(), ref DtrRightClick);
+        }
         if (ImGui.Checkbox("Align camera to movement direction".Loc(), ref AlignCameraToMovement))
         {
             ClearIPCOverride(nameof(AlignCameraToMovement));
@@ -211,6 +221,38 @@ public class Config
         ImGui.SliderFloat("Randomness Multiplier".Loc(), ref RandomnessMultiplier, 0f, 1.0f, "%.2f");
         if (ImGui.IsItemDeactivatedAfterEdit())
             NotifyModified();
+    }
+
+    private static readonly DtrClickAction[] DtrActions = Enum.GetValues<DtrClickAction>();
+
+    private static string DtrActionName(DtrClickAction a) => a switch
+    {
+        DtrClickAction.MoveToFlag => "Move to map flag".Loc(),
+        DtrClickAction.PauseResume => "Pause / resume movement".Loc(),
+        DtrClickAction.StopMovement => "Stop movement".Loc(),
+        DtrClickAction.ReloadNavmesh => "Reload navmesh".Loc(),
+        _ => "Open / close main window".Loc(),
+    };
+
+    private void DtrActionCombo(string label, ref DtrClickAction value)
+    {
+        ImGui.SetNextItemWidth(UiScale.Px(200));
+        using (var combo = ImRaii.Combo(label, DtrActionName(value)))
+        {
+            if (combo)
+            {
+                foreach (var a in DtrActions)
+                {
+                    if (ImGui.Selectable(DtrActionName(a), a == value) && a != value)
+                    {
+                        value = a;
+                        NotifyModified();
+                    }
+                }
+            }
+        }
+        if (value == DtrClickAction.PauseResume)
+            ImGuiComponents.HelpMarker("Pausing turns off \"Allow movement\" while keeping the path; click again to resume. It is turned back on automatically when the path ends.".Loc());
     }
 
     // 勾選框＋說明圖示；改了就 NotifyModified。

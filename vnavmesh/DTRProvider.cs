@@ -6,6 +6,16 @@ using System;
 
 namespace Navmesh;
 
+// 資訊列點擊動作。數值存進設定檔 ⇒ 只能往後加、不可重排；認不得的值當成 ToggleMainWindow。
+public enum DtrClickAction
+{
+    ToggleMainWindow,
+    MoveToFlag,
+    PauseResume,
+    StopMovement,
+    ReloadNavmesh,
+}
+
 public class DTRProvider : IDisposable
 {
     private NavmeshManager _manager;
@@ -15,7 +25,7 @@ public class DTRProvider : IDisposable
 
     // 上一次寫進資訊列時的輸入；null＝還沒寫過。只在框架執行緒讀寫。
     // 建置進度以畫面上的百分比字串當鍵：進度每塊 tile 都在變，顯示只到整數百分比。
-    private (bool Building, bool HasMesh, bool Moving, int Queued, bool Degraded)? _lastKey;
+    private (bool Building, bool HasMesh, bool Moving, int Queued, bool Degraded, bool Paused, DtrClickAction Left, DtrClickAction Right)? _lastKey;
     private string _lastPercent = "";
 
     public DTRProvider(NavmeshManager manager, AsyncMoveRequest asyncMove, FollowPath followPath)
@@ -26,11 +36,82 @@ public class DTRProvider : IDisposable
         _dtrBarEntry = Service.DtrBar.Get("vnavmesh");
     }
 
+    private Action? _toggleWindow;
+
+    // 「暫停」改的是使用者的移動開關（FollowPath.MovementAllowed）；路徑結束時由 Update 還原，免得之後的路徑都不動。
+    private bool _pausedByDtr;
+
     /// <summary>
-    /// 左右鍵共用的動作（開關主視窗；vnavmesh 沒有獨立設定視窗）。由 Plugin 在建立視窗之後注入。
+    /// 開關主視窗的動作（vnavmesh 沒有獨立設定視窗）。由 Plugin 在建立視窗之後注入。
     /// </summary>
     public void SetToggleWindowAction(Action toggleWindow)
-        => _dtrBarEntry.OnClick = _ => toggleWindow();
+    {
+        _toggleWindow = toggleWindow;
+        _dtrBarEntry.OnClick = OnClick;
+    }
+
+    private bool IsMoving => _asyncMove.TaskInProgress || _followPath.WaypointCount > 0;
+
+    private DtrClickAction ActionFor(bool right, bool moving)
+        => right ? Service.Config.DtrRightClick : moving ? Service.Config.DtrLeftClickMoving : Service.Config.DtrLeftClickIdle;
+
+    private void OnClick(DtrInteractionEvent e)
+    {
+        try
+        {
+            Execute(ActionFor(e.ClickType == MouseClickType.Right, IsMoving));
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Error(ex, "[DTR] 點擊動作失敗");
+        }
+    }
+
+    private void Execute(DtrClickAction action)
+    {
+        switch (action)
+        {
+            case DtrClickAction.MoveToFlag:
+                var pt = _manager.Query is { } q ? MapUtils.FlagToPoint(q) : null;
+                if (pt != null)
+                    _asyncMove.MoveTo(pt.Value, false);
+                else
+                    Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {"No map flag, or no navmesh for this zone yet.".Loc()}");
+                break;
+            case DtrClickAction.PauseResume:
+                if (_pausedByDtr && !_followPath.MovementAllowed)
+                {
+                    _followPath.MovementAllowed = true;
+                    _pausedByDtr = false;
+                    Service.Log.Information("[DTR] 繼續移動");
+                }
+                else if (IsMoving && _followPath.MovementAllowed)
+                {
+                    _followPath.MovementAllowed = false;
+                    _pausedByDtr = true;
+                    Service.Log.Information("[DTR] 暫停移動（路徑保留；再按一次繼續，路徑結束時自動恢復）");
+                }
+                break;
+            case DtrClickAction.StopMovement:
+                _followPath.StopFromCommand("資訊列:停止");
+                break;
+            case DtrClickAction.ReloadNavmesh:
+                _manager.Reload(true);
+                break;
+            default:
+                _toggleWindow?.Invoke();
+                break;
+        }
+    }
+
+    private static string ActionLabel(DtrClickAction a) => a switch
+    {
+        DtrClickAction.MoveToFlag => "走到地圖標記",
+        DtrClickAction.PauseResume => "暫停／繼續移動",
+        DtrClickAction.StopMovement => "停止移動",
+        DtrClickAction.ReloadNavmesh => "重新載入導航網格",
+        _ => "開啟／關閉 vnavmesh 主視窗",
+    };
 
     public void Dispose()
     {
@@ -39,6 +120,13 @@ public class DTRProvider : IDisposable
 
     public void Update()
     {
+        // 使用者在別處重新允許移動、或路徑已結束 ⇒ 暫停作廢（後者要把開關還原）。
+        if (_pausedByDtr && (_followPath.MovementAllowed || !IsMoving))
+        {
+            _followPath.MovementAllowed = true;
+            _pausedByDtr = false;
+        }
+
         _dtrBarEntry.Shown = Service.Config.EnableDTR;
         if (_dtrBarEntry.Shown)
         {
@@ -60,7 +148,9 @@ public class DTRProvider : IDisposable
             var percentLen = 0;
             if (loadProgress >= 0 && !(loadProgress * 100).TryFormat(percent, out percentLen, "f0"))
                 percentLen = -1;
-            var key = (loadProgress >= 0, hasMesh, asyncMoveActive || isMoving, numQueued, degraded);
+            var paused = _pausedByDtr;
+            var cfg = Service.Config;
+            var key = (loadProgress >= 0, hasMesh, asyncMoveActive || isMoving, numQueued, degraded, paused, (asyncMoveActive || isMoving) ? cfg.DtrLeftClickMoving : cfg.DtrLeftClickIdle, cfg.DtrRightClick);
             if (percentLen >= 0 && _lastKey == key && percent[..percentLen].SequenceEqual(_lastPercent))
                 return;
             _lastKey = percentLen >= 0 ? key : null;
@@ -98,13 +188,17 @@ public class DTRProvider : IDisposable
             // 圖示化之後光看畫面認不出是哪個外掛，所以提示要把「這是什麼、圖示代表什麼」講完整。
             var state = loadProgress >= 0 ? $"導航網格建置中 {loadProgress * 100:f0}%"
                       : !hasMesh ? "沒有導航網格"
-                      : asyncMoveActive || isMoving ? "尋路／移動中"
+                      : asyncMoveActive || isMoving ? (paused ? "尋路／移動中（已從資訊列暫停）" : "尋路／移動中")
                       : "導航網格就緒";
             _dtrBarEntry.Tooltip = new SeString(new TextPayload(
                 $"vnavmesh — 導航網格\n目前：{state}\n\n" +
                 "圖示：乙太網＝就緒／飛行區＝尋路中／警告＝建置中／禁止＝沒有網格\n" +
-                "左鍵／右鍵：開啟／關閉 vnavmesh 主視窗" +
+                ClickHint(key.Item7, key.Item8) +
                 (degraded ? "\n\n部分功能因遊戲改版後位址對不上而停用，詳見 vnavmesh 主視窗（/vnav）。" : "")));
         }
     }
+
+    // 左右鍵同一個動作時合成一行，預設設定下的提示與以前一字不差。
+    private static string ClickHint(DtrClickAction left, DtrClickAction right)
+        => left == right ? $"左鍵／右鍵：{ActionLabel(left)}" : $"左鍵：{ActionLabel(left)}\n右鍵：{ActionLabel(right)}";
 }

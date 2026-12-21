@@ -502,12 +502,12 @@ public class FollowPath : IDisposable
         }
     }
 
-    /// <summary>/vnav stop：行為就是 <see cref="Stop"/>。指令很少下，沒有路徑也記一行。</summary>
-    public void StopFromCommand()
+    /// <summary>/vnav stop（與資訊列的停止動作）：行為就是 <see cref="Stop"/>。很少下，沒有路徑也記一行。</summary>
+    public void StopFromCommand(string source = "指令:vnav-stop")
     {
         var cleared = WaypointCount;
         Stop();
-        ReportStop("指令:vnav-stop", true, cleared);
+        ReportStop(source, true, cleared);
     }
 
     private double PathElapsedMs()
