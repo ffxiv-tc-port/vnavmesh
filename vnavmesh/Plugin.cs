@@ -7,6 +7,7 @@ using System;
 using System.IO;
 using System.Numerics;
 using System.Runtime.ExceptionServices;
+using System.Threading.Tasks;
 
 namespace Navmesh;
 
@@ -76,6 +77,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        _disposed = true;
         Service.Framework.Update -= OnUpdate;
 
         Service.CommandManager.RemoveHandler("/vnav");
@@ -208,10 +210,87 @@ public sealed class Plugin : IDalamudPlugin
     {
         if (_navmeshManager.Query == null)
             return;
-        var pt = MapUtils.FlagToPoint(_navmeshManager.Query);
-        if (pt == null)
+        if (fly)
+        {
+            var pt = MapUtils.FlagToPoint(_navmeshManager.Query);
+            if (pt != null)
+                _asyncMove.MoveTo(pt.Value, true);
             return;
-        _asyncMove.MoveTo(pt.Value, fly);
+        }
+        if (MapUtils.CurrentFlagPosition() is not { } flag)
+            return;
+        var seq = ++_moveFlagSeq;
+        var index = _navmeshManager.Current.ConnectivityTask();
+        if (index.IsCompleted)
+            MoveToFlagReachable(flag);
+        else
+            _ = MoveFlagAfterIndex(index, flag, seq);
+    }
+
+    /// <summary>地面 moveflag 在旗標附近找走得到的落點的半徑（米）。</summary>
+    private const float MoveFlagReachRadius = 50;
+    /// <summary>這一代的連通索引還在建時，moveflag 最多等這麼久再決定落點。</summary>
+    private static readonly TimeSpan MoveFlagIndexWait = TimeSpan.FromSeconds(3);
+    private int _moveFlagSeq;
+    private volatile bool _disposed;
+    private string? _moveFlagNoticeKey;
+
+    // 等索引的期間又下了一次 moveflag＝只做最新那一次。
+    private async Task MoveFlagAfterIndex(Task index, Vector2 flag, int seq)
+    {
+        try
+        {
+            await Task.WhenAny(index, Task.Delay(MoveFlagIndexWait)).ConfigureAwait(false);
+            if (_disposed || Service.Framework.IsFrameworkUnloading)
+                return;
+            await Service.Framework.RunOnFrameworkThread(() =>
+            {
+                if (!_disposed && seq == _moveFlagSeq)
+                    MoveToFlagReachable(flag);
+            });
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Error(ex, "[moveflag] 等待連通索引後移動失敗");
+        }
+    }
+
+    // 框架執行緒。旗標正下方的舊落點走得到就照舊；走不到（或沒有）才改走附近走得到的點；都不行退回舊落點並提示一次。
+    private void MoveToFlagReachable(Vector2 flag)
+    {
+        if (_navmeshManager.Query is not { } q || Service.ObjectTable.LocalPlayer is not { } player)
+            return;
+        var from = player.Position;
+        var target = new Vector3(flag.X, 1024, flag.Y);
+        var old = q.FindPointOnFloor(target);
+        if (old != null && _navmeshManager.IsConnected(from, old.Value, 5, 5) == 1)
+        {
+            _asyncMove.MoveTo(old.Value, false);
+            return;
+        }
+        var status = _navmeshManager.ResolveReachableNear(target, from, MoveFlagReachRadius, out var reachable);
+        if (status == NavmeshManager.ReachableNearStatus.Found)
+        {
+            Service.Log.Information($"[moveflag] 旗標正下方的落點 {(old?.ToString() ?? "（沒有）")} 從目前位置走不到，改走到 {reachable}（離旗標水平 {Vector2.Distance(new(reachable.X, reachable.Z), flag):f1} 米）");
+            _asyncMove.MoveTo(reachable, false);
+            return;
+        }
+        if (old == null)
+            return;
+        var reason = status switch
+        {
+            NavmeshManager.ReachableNearStatus.NoStart => "you are not standing on the navmesh".Loc(),
+            NavmeshManager.ReachableNearStatus.NotReady => "the connectivity index for this zone is not ready yet".Loc(),
+            _ => "nothing within ?? m of the flag connects to where you are".Loc(MoveFlagReachRadius.ToString("f0")),
+        };
+        var key = $"{flag}|{status}";
+        if (key != _moveFlagNoticeKey)
+        {
+            _moveFlagNoticeKey = key;
+            Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {"/vnav moveflag: no reachable spot near the flag (??); walking toward the point under the flag instead, which may stop short.".Loc(reason)}");
+        }
+        Service.Log.Information($"[moveflag] 旗標附近找不到走得到的落點（{status}），退回旗標正下方的落點 {old.Value}");
+        _asyncMove.MoveTo(old.Value, false);
     }
 
     private void AlignCameraCommand(string arg)

@@ -108,7 +108,7 @@ public static class MapUtils
     ///    全都走這一條(IsInFrameworkUpdateThread 比的是<b>執行緒身分</b>，不是「現在在不在
     ///    Update 裡」，所以 UI 的 Draw 回呼也算)。這條路徑<b>不開需求窗</b>。
     /// </summary>
-    private static Vector2? CurrentFlagPosition()
+    public static Vector2? CurrentFlagPosition()
     {
         if (Service.Framework.IsInFrameworkUpdateThread)
             return ReadFlagPosition();
