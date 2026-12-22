@@ -9,8 +9,9 @@ that applies to that material.
 - Source: https://github.com/AtmoOmen/Navex
 - Taken from commit: `9ecb712872e3a0f1a6ca5c982eda21a03aebc957` (2026-12-21). Only material from
   commit `37198566bb2c125697293066b349906404b1003c` or later (the BSD-3-Clause relicensing) is used.
-- What was taken: per-territory navmesh customization data (off-mesh connection coordinates).
-  Files that contain it say so in a header comment that points back to this notice.
+- What was taken: per-territory navmesh customization data (off-mesh connection coordinates), and
+  adapted source code (upward jump link generation; the "passed the waypoint" check used when following
+  a path). Files that contain it say so in a header comment that points back to this notice.
 - This project is not Navex, is not maintained or endorsed by the Navex author, and does not use
   the Navex name or any Navex icon or visual asset (those are excluded from the license below;
   see the upstream `TRADEMARK.md`).

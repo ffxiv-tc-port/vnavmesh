@@ -70,6 +70,8 @@ public class Config
     public bool UpwardJumpLinks;
     // 卡住自動重算（FollowPath.StepStuckRepath）：只對 SimpleMove 自己算的路徑；預設關＝行為不變。
     public bool AutoRepathOnStuck;
+    // 越過即前進（FollowPath.PassedWaypoint）：預設關＝路徑點只看距離，行為不變。
+    public bool AdvancePastWaypoints;
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -228,6 +230,7 @@ public class Config
         ImGui.SliderFloat("Randomness Multiplier".Loc(), ref RandomnessMultiplier, 0f, 1.0f, "%.2f");
         if (ImGui.IsItemDeactivatedAfterEdit())
             NotifyModified();
+        CheckboxWithHelp("Advance once a waypoint is passed".Loc(), ref AdvancePastWaypoints, "Besides reaching a waypoint, the route also moves on to the next one once you have gone past it (within about 1.2 yalms on the ground, 2.5 in the air), so a fast mount that overshoots a waypoint does not turn back to touch it. Not used for the destination, for turns sharper than 60 degrees, for jump points, shortcuts and fixed client paths, or while you are steering by hand. Applies to every route, including those sent by other plugins. Off = unchanged.".Loc());
     }
 
     private static readonly DtrClickAction[] DtrActions = Enum.GetValues<DtrClickAction>();

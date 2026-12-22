@@ -272,6 +272,7 @@ public class FollowPath : IDisposable
         //    （剩幾個點、隊首在哪、終點在哪）因此一定描述同一份路徑。
         var started = Volatile.Read(ref _path);
         var path = started;
+        var advancePast = Service.Config.AdvancePastWaypoints && !InputYieldActive;
 
         while (path.Count > 0)
         {
@@ -311,7 +312,7 @@ public class FollowPath : IDisposable
                 c.Y = 0;
             }
 
-            if (DistanceToLineSegment(a, b, c) > tolerance)
+            if (DistanceToLineSegment(a, b, c) > tolerance && !(advancePast && PassedWaypoint(path, player.Position)))
                 break;
 
             path = path.Advance();
@@ -469,6 +470,19 @@ public class FollowPath : IDisposable
         ResetClientPathWait();
         return true;
     }
+
+    // 「越過即前進」的路徑層級守門：終點、路徑第一點（沒有這一段的起點）、跳躍／捷徑／客戶端路徑的點都不套用。
+    private bool PassedWaypoint(PathSnapshot path, Vector3 playerPos)
+    {
+        if (path.Count < 2 || path.Consumed == 0)
+            return false;
+        var start = path.All[path.Consumed - 1];
+        var end = path[0];
+        return IsPlainArea(start.Type) && IsPlainArea(end.Type)
+            && WaypointPassGate.Passed(start.Position, end.Position, path[1].Position, playerPos, IgnoreDeltaY);
+    }
+
+    private static bool IsPlainArea(Navmesh.AreaId t) => t is Navmesh.AreaId.None or Navmesh.AreaId.Default;
 
     private static float DistanceToLineSegment(Vector3 v, Vector3 a, Vector3 b)
     {
