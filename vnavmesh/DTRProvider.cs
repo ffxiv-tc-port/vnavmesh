@@ -37,16 +37,18 @@ public class DTRProvider : IDisposable
     }
 
     private Action? _toggleWindow;
+    private Func<bool>? _moveToFlag;
 
     // 「暫停」改的是使用者的移動開關（FollowPath.MovementAllowed）；路徑結束時由 Update 還原，免得之後的路徑都不動。
     private bool _pausedByDtr;
 
     /// <summary>
-    /// 開關主視窗的動作（vnavmesh 沒有獨立設定視窗）。由 Plugin 在建立視窗之後注入。
+    /// 開關主視窗的動作（vnavmesh 沒有獨立設定視窗）與「走到地圖標記」（和 /vnav moveflag 共用，回傳 false＝沒有網格或標記）。由 Plugin 在建立視窗之後注入。
     /// </summary>
-    public void SetToggleWindowAction(Action toggleWindow)
+    public void SetToggleWindowAction(Action toggleWindow, Func<bool> moveToFlag)
     {
         _toggleWindow = toggleWindow;
+        _moveToFlag = moveToFlag;
         _dtrBarEntry.OnClick = OnClick;
     }
 
@@ -72,10 +74,7 @@ public class DTRProvider : IDisposable
         switch (action)
         {
             case DtrClickAction.MoveToFlag:
-                var pt = _manager.Query is { } q ? MapUtils.FlagToPoint(q) : null;
-                if (pt != null)
-                    _asyncMove.MoveTo(pt.Value, false);
-                else
+                if (_moveToFlag?.Invoke() != true)
                     Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {"No map flag, or no navmesh for this zone yet.".Loc()}");
                 break;
             case DtrClickAction.PauseResume:

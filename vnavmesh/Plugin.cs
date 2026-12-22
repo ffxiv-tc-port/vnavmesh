@@ -40,7 +40,7 @@ public sealed class Plugin : IDalamudPlugin
 
         WindowSystem.AddWindow(_wndMain);
         // 主視窗比 DTRProvider 晚建立，所以 DTR 的點擊動作在這裡才注入。
-        _dtrProvider.SetToggleWindowAction(() => _wndMain.IsOpen ^= true);
+        _dtrProvider.SetToggleWindowAction(() => _wndMain.IsOpen ^= true, () => MoveToFlagGround(true));
         //_wndMain.IsOpen = true;
 
         dalamud.UiBuilder.Draw += Draw;
@@ -217,14 +217,24 @@ public sealed class Plugin : IDalamudPlugin
                 _asyncMove.MoveTo(pt.Value, true);
             return;
         }
-        if (MapUtils.CurrentFlagPosition() is not { } flag)
-            return;
+        MoveToFlagGround(false);
+    }
+
+    /// <summary>
+    /// 地面「走到地圖標記」，/vnav moveflag 與 DTR 共用（框架執行緒）。
+    /// 回傳 false＝沒有網格或沒有標記，什麼都沒做；true＝已接手（落點可能延後到連通索引好了才決定）。
+    /// </summary>
+    private bool MoveToFlagGround(bool fromDtr)
+    {
+        if (_navmeshManager.Query == null || MapUtils.CurrentFlagPosition() is not { } flag)
+            return false;
         var seq = ++_moveFlagSeq;
         var index = _navmeshManager.Current.ConnectivityTask();
         if (index.IsCompleted)
-            MoveToFlagReachable(flag);
+            MoveToFlagReachable(flag, fromDtr);
         else
-            _ = MoveFlagAfterIndex(index, flag, seq);
+            _ = MoveFlagAfterIndex(index, flag, seq, fromDtr);
+        return true;
     }
 
     /// <summary>地面 moveflag 在旗標附近找走得到的落點的半徑（米）。</summary>
@@ -236,7 +246,7 @@ public sealed class Plugin : IDalamudPlugin
     private string? _moveFlagNoticeKey;
 
     // 等索引的期間又下了一次 moveflag＝只做最新那一次。
-    private async Task MoveFlagAfterIndex(Task index, Vector2 flag, int seq)
+    private async Task MoveFlagAfterIndex(Task index, Vector2 flag, int seq, bool fromDtr)
     {
         try
         {
@@ -246,7 +256,7 @@ public sealed class Plugin : IDalamudPlugin
             await Service.Framework.RunOnFrameworkThread(() =>
             {
                 if (!_disposed && seq == _moveFlagSeq)
-                    MoveToFlagReachable(flag);
+                    MoveToFlagReachable(flag, fromDtr);
             });
         }
         catch (Exception ex)
@@ -256,7 +266,7 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     // 框架執行緒。旗標正下方的舊落點走得到就照舊；走不到（或沒有）才改走附近走得到的點；都不行退回舊落點並提示一次。
-    private void MoveToFlagReachable(Vector2 flag)
+    private void MoveToFlagReachable(Vector2 flag, bool fromDtr)
     {
         if (_navmeshManager.Query is not { } q || Service.ObjectTable.LocalPlayer is not { } player)
             return;
@@ -276,7 +286,11 @@ public sealed class Plugin : IDalamudPlugin
             return;
         }
         if (old == null)
+        {
+            if (fromDtr)
+                Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {"No map flag, or no navmesh for this zone yet.".Loc()}");
             return;
+        }
         var reason = status switch
         {
             NavmeshManager.ReachableNearStatus.NoStart => "you are not standing on the navmesh".Loc(),
@@ -287,7 +301,10 @@ public sealed class Plugin : IDalamudPlugin
         if (key != _moveFlagNoticeKey)
         {
             _moveFlagNoticeKey = key;
-            Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {"/vnav moveflag: no reachable spot near the flag (??); walking toward the point under the flag instead, which may stop short.".Loc(reason)}");
+            var notice = fromDtr
+                ? "Move to map flag: no reachable spot near the flag (??); walking toward the point under the flag instead, which may stop short.".Loc(reason)
+                : "/vnav moveflag: no reachable spot near the flag (??); walking toward the point under the flag instead, which may stop short.".Loc(reason);
+            Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {notice}");
         }
         Service.Log.Information($"[moveflag] 旗標附近找不到走得到的落點（{status}），退回旗標正下方的落點 {old.Value}");
         _asyncMove.MoveTo(old.Value, false);
