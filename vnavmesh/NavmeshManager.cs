@@ -49,6 +49,41 @@ public sealed class NavmeshManager : IDisposable
         public readonly NavmeshQuery? Query = query;
         /// <summary>發佈這一代時的 <see cref="MeshEpoch"/>。</summary>
         public readonly long Epoch = epoch;
+
+        // 連通索引跟著這一代：換代＝新物件＝重建，不會沿用舊網格的索引。
+        private Task<MeshConnectivity?>? _connectivity;
+
+        /// <summary>這一代的連通索引；第一次呼叫時在執行緒池開始建，從不阻塞。沒有網格或建置失敗＝結果 null。任何執行緒可呼叫。</summary>
+        public Task<MeshConnectivity?> ConnectivityTask()
+        {
+            if (Volatile.Read(ref _connectivity) is { } existing)
+                return existing;
+            if (Mesh == null)
+                return Task.FromResult<MeshConnectivity?>(null);
+            var tcs = new TaskCompletionSource<MeshConnectivity?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Interlocked.CompareExchange(ref _connectivity, tcs.Task, null) is { } raced)
+                return raced;
+            var mesh = Mesh.Mesh;
+            var epoch = Epoch;
+            Task.Run(() =>
+            {
+                try
+                {
+                    var c = MeshConnectivity.Build(mesh, false);
+                    Service.Log.Information($"[NavmeshManager] 連通索引建好（世代 {epoch}）：多邊形 {c.PolyCount}、分量 {c.ComponentCount}、最大分量 {c.LargestComponent}、分量間連結 {c.DagEdges}、{c.BuildMs:f0} ms、常駐約 {c.RetainedBytes / 1024} KB");
+                    tcs.SetResult(c);
+                }
+                catch (Exception ex)
+                {
+                    Service.Log.Error(ex, $"[NavmeshManager] 連通索引建置失敗（世代 {epoch}）；這一代的 Query.Mesh.IsConnected 一律回 -1、ReachablePointNear 退回 PointOnFloor");
+                    tcs.SetResult(null);
+                }
+            });
+            return tcs.Task;
+        }
+
+        /// <summary>索引建好了才回，否則回 null 並（第一次時）開始建。</summary>
+        public MeshConnectivity? ConnectivityIfReady() => ConnectivityTask() is { IsCompletedSuccessfully: true } t ? t.Result : null;
     }
 
     private static readonly MeshGeneration NoMesh = new(null, null);
@@ -711,6 +746,69 @@ public sealed class NavmeshManager : IDisposable
         }
         Log($"Nav.PathfindCancelOwned({owner}): cancelled {hit.Count}");
         return hit.Count;
+    }
+
+    /// <summary>
+    /// IPC Query.Mesh.IsConnected：1＝from 沿預設篩選器（不走向上跳躍連結）走得到 to、0＝走不到、
+    /// -1＝不知道（沒有網格、這一代的連通索引還在建、任一點吸附不到）。不擲、不阻塞；任何執行緒可呼叫。
+    /// </summary>
+    public int IsConnected(Vector3 from, Vector3 to, float halfExtentXZ, float halfExtentY)
+    {
+        try
+        {
+            var gen = Current;
+            if (gen.Query is not { } q || gen.ConnectivityIfReady() is not { } conn)
+                return -1;
+            var a = conn.ComponentOf(q.FindNearestMeshPoly(from, halfExtentXZ, halfExtentY));
+            var b = conn.ComponentOf(q.FindNearestMeshPoly(to, halfExtentXZ, halfExtentY));
+            return a < 0 || b < 0 ? -1 : conn.Reaches(a, b) ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Error($"[NavmeshManager] Query.Mesh.IsConnected 內部錯誤（{from} -> {to}）：{ex}");
+            return -1;
+        }
+    }
+
+    /// <summary>ResolveReachableNear 的結果；NotReady＝沒有網格或連通索引還在建。</summary>
+    public enum ReachableNearStatus { Found, NotFound, NoStart, NotReady }
+
+    /// <summary>在 target 的 XZ 附近找 from 走得到的網格點（規則見 <see cref="MeshConnectivity.ResolveNear"/>）；radiusXZ 夾在 0.5～512 米。不擲、不阻塞。</summary>
+    public ReachableNearStatus ResolveReachableNear(Vector3 target, Vector3 from, float radiusXZ, out Vector3 point)
+    {
+        point = default;
+        var gen = Current;
+        if (gen.Query is not { } q || gen.ConnectivityIfReady() is not { } conn)
+            return ReachableNearStatus.NotReady;
+        var r = float.IsNaN(radiusXZ) ? 0.5f : Math.Clamp(radiusXZ, 0.5f, MeshConnectivity.MaxRadiusXZ);
+        return conn.ResolveNear(q, target, from, r, out point) switch
+        {
+            MeshConnectivity.NearStatus.Found => ReachableNearStatus.Found,
+            MeshConnectivity.NearStatus.NoStart => ReachableNearStatus.NoStart,
+            _ => ReachableNearStatus.NotFound,
+        };
+    }
+
+    /// <summary>
+    /// IPC Query.Mesh.ReachablePointNear：找到回點；索引建好、起點也吸附得到但半徑內沒有走得到的點回 null；
+    /// 不知道（索引還在建、起點吸附不到）時退回 Query.Mesh.PointOnFloor(target, min(radiusXZ, 5)) 的結果。沒有網格回 null。不擲、不阻塞。
+    /// </summary>
+    public Vector3? ReachablePointNear(Vector3 target, Vector3 from, float radiusXZ)
+    {
+        try
+        {
+            var status = ResolveReachableNear(target, from, radiusXZ, out var point);
+            if (status == ReachableNearStatus.Found)
+                return point;
+            if (status == ReachableNearStatus.NotFound)
+                return null;
+            return Current.Query?.FindPointOnFloor(target, float.IsNaN(radiusXZ) ? 5 : Math.Clamp(radiusXZ, 0.5f, 5));
+        }
+        catch (Exception ex)
+        {
+            Service.Log.Error($"[NavmeshManager] Query.Mesh.ReachablePointNear 內部錯誤（{target} 自 {from}）：{ex}");
+            return null;
+        }
     }
 
     /// <summary>

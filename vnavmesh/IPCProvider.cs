@@ -150,6 +150,13 @@ class IPCProvider : IDisposable
             return true;
         });
 
+        // -- 連通查詢（每一代網格第一次查詢時在背景建索引；舊端點一支都不改）------------------------
+        // 🔴 跨插件契約：要改形狀就換新名字。舊版 vnavmesh 沒有這兩支＝IpcNotReadyError，呼叫端退回 PointOnFloor／不判連通。
+        // 1 走得到、0 走不到、-1 不知道（沒有網格、索引還在建、吸附不到）。與預設尋路篩選器一致：不走向上跳躍連結。
+        RegisterFunc("Query.Mesh.IsConnected", (Vector3 from, Vector3 to, float halfExtentXZ, float halfExtentY) => navmeshManager.IsConnected(from, to, halfExtentXZ, halfExtentY));
+        // target 附近 from 走得到的網格點；半徑內沒有回 null；索引還在建或 from 吸附不到時照回 PointOnFloor 的結果。
+        RegisterFunc("Query.Mesh.ReachablePointNear", (Vector3 target, Vector3 from, float radiusXZ) => navmeshManager.ReachablePointNear(target, from, radiusXZ));
+
         RegisterFunc("Window.IsOpen", () => mainWindow.IsOpen);
         RegisterAction("Window.SetOpen", (bool v) => mainWindow.IsOpen = v);
 
