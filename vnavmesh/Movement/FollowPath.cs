@@ -58,6 +58,11 @@ public class FollowPath : IDisposable
     private int _jumpAttempts;
     private long _jumpLastMs;
 
+    // 自動潛水（設定 AutoDiveFromSurface，只在框架執行緒讀寫）：判斷在 DiveGate、原生呼叫在 DiveTrigger。
+    private readonly DiveTrigger _dive = new();
+    private readonly DiveGate _diveGate = new();
+    private bool _diveHealthReported;
+
     // 「路徑要飛但沒上坐騎」的診斷節流。這個分支每幀都會走到,無節流地寫 log 就是洗版。
     // 要使用者回報的診斷，寫 Information。
     private static readonly TimeSpan NeedMountLogInterval = TimeSpan.FromSeconds(10);
@@ -397,6 +402,9 @@ public class FollowPath : IDisposable
                     return;
                 }
             }
+
+            if (Service.Config.AutoDiveFromSurface && StepAutoDive(path, player.Position))
+                return;
 
             if (Service.Config.AutoRepathOnStuck && path.Replannable)
                 StepStuckRepath(path, player.Position);
@@ -1078,6 +1086,78 @@ public class FollowPath : IDisposable
         ++_jumpAttempts;
         _jumpLastMs = now;
         Service.Log.Information($"[向上跳躍] 第 {_jumpAttempts}/{MaxUpwardJumpAttempts} 次起跳：位置 {playerPos:f1}，落點 {landing:f1}（距離 {toLanding:f1} 碼，高 {landing.Y - playerPos.Y:f1} 碼）。");
+    }
+
+    /// <summary>水面游泳、飛行路徑的下一點在水下時替使用者潛水。回 true＝路徑已停止、這一幀到此為止。框架執行緒。</summary>
+    private bool StepAutoDive(PathSnapshot path, Vector3 playerPos)
+    {
+        if (_dive.DisabledReason != null && !_diveHealthReported)
+        {
+            _diveHealthReported = true;
+            FeatureHealth.Report("movement.dive",
+                "Automatic diving from the water surface is off (game function check failed): press \"Flying/Diving: Descend\" yourself where the route goes underwater.",
+                $"[自動潛水] 停用（插件其餘功能不受影響）：{_dive.DisabledReason}");
+        }
+
+        var now = Environment.TickCount64;
+        var input = new DiveGate.Input
+        {
+            FeatureOn = true,
+            PathRunning = path.Count > 0,
+            MovementAllowed = EffectiveMovementAllowed,
+            Yielding = InputYieldActive,
+            Swimming = Service.Condition[ConditionFlag.Swimming],
+            Diving = Service.Condition[ConditionFlag.Diving],
+            InFlight = Service.Condition[ConditionFlag.InFlight],
+            Busy = InTransition || HeldInPlaceByGame || Service.Condition[ConditionFlag.Jumping],
+            FlyPath = !IgnoreDeltaY,
+            PlayerY = playerPos.Y,
+            NextY = path[0].Position.Y,
+            LastWalkWriteMs = _movement.LastWalkWriteMs,
+            OnFrameworkThread = Service.Framework.IsInFrameworkUpdateThread,
+        };
+        bool? unlocked = null;
+        var collisionReady = false;
+        if (DiveGate.Wants(input))
+        {
+            unlocked = DiveTrigger.DiveUnlocked();
+            collisionReady = DiveTrigger.CollisionReady;
+            input.TriggerReady = _dive.DisabledReason == null && unlocked != false && collisionReady;
+        }
+
+        switch (_diveGate.Step(now, input, path.All))
+        {
+            case DiveGate.Decision.Call:
+                var ret = _dive.TryDive();
+                _movement.SuppressOverride = true;
+                Service.Log.Information($"[自動潛水] 第 {_diveGate.Attempts}/{DiveGate.MaxAttempts} 次呼叫遊戲的潛水函式：回傳 {(ret is { } r ? r.ToString() : "沒有呼叫")}；"
+                    + $"位置 {playerPos:f1}，下一個路徑點 {path[0].Position:f1}（低 {playerPos.Y - path[0].Position.Y:f1} 米），騎乘={Service.Condition[ConditionFlag.Mounted]}，已解鎖潛水={unlocked?.ToString() ?? "?"}。");
+                break;
+            case DiveGate.Decision.Pause:
+                _movement.SuppressOverride = true;
+                break;
+            case DiveGate.Decision.Succeeded:
+                Service.Log.Information($"[自動潛水] 已潛入水中，繼續跟隨路徑（位置 {playerPos:f1}）。");
+                break;
+            case DiveGate.Decision.Unavailable:
+                var why = _dive.DisabledReason != null ? "game function check failed"
+                    : unlocked == false ? "diving is not unlocked on this character"
+                    : "collision data is not ready";
+                Service.Log.Information($"[自動潛水] 這段路線要潛到水下但沒有呼叫：{why}（{_dive.DisabledReason ?? "-"}）；已解鎖潛水={unlocked?.ToString() ?? "?"}，碰撞模組={collisionReady}。路徑照舊保留。");
+                var unavailableMsg = "This part of the route goes underwater, but automatic diving is unavailable (??). Press \"Flying/Diving: Descend\" to dive yourself; the path continues once you are underwater.".Loc(why.Loc());
+                Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {unavailableMsg}");
+                break;
+            case DiveGate.Decision.Exhausted:
+                var cleared = path.Count;
+                Stop();
+                Service.Log.Information($"[自動潛水] 試了 {DiveGate.MaxAttempts} 次仍沒有潛水，停止跟隨並清掉剩下的 {cleared} 個路徑點。"
+                    + $"位置 {playerPos:f1}，下一個路徑點 {path[0].Position:f1}；游泳={input.Swimming}，騎乘={Service.Condition[ConditionFlag.Mounted]}，已解鎖潛水={unlocked?.ToString() ?? "?"}，碰撞模組={collisionReady}。");
+                ReportStop("自動潛水失敗", false, cleared);
+                var exhaustedMsg = "Tried to dive ?? times without success, so the path was stopped. Press \"Flying/Diving: Descend\" to dive yourself, then start moving again.".Loc(DiveGate.MaxAttempts);
+                Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] {exhaustedMsg}");
+                return true;
+        }
+        return false;
     }
 
     /// <summary>回 true＝這一次真的送出了跳躍（潛水、位址解不出來、100 毫秒節流內都回 false）。</summary>

@@ -72,6 +72,8 @@ public class Config
     public bool AutoRepathOnStuck;
     // 越過即前進（FollowPath.PassedWaypoint）：預設關＝路徑點只看距離，行為不變。
     public bool AdvancePastWaypoints;
+    // 水面游泳時自動潛水（FollowPath.StepAutoDive）：預設關＝行為不變。
+    public bool AutoDiveFromSurface;
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -231,6 +233,7 @@ public class Config
         if (ImGui.IsItemDeactivatedAfterEdit())
             NotifyModified();
         CheckboxWithHelp("Advance once a waypoint is passed".Loc(), ref AdvancePastWaypoints, "Besides reaching a waypoint, the route also moves on to the next one once you have gone past it (within about 1.2 yalms on the ground, 2.5 in the air), so a fast mount that overshoots a waypoint does not turn back to touch it. Not used for the destination, for turns sharper than 60 degrees, for jump points, shortcuts and fixed client paths, or while you are steering by hand. Applies to every route, including those sent by other plugins. Off = unchanged.".Loc());
+        CheckboxWithHelp("Dive automatically when the route goes underwater".Loc(), ref AutoDiveFromSurface, "When you are swimming on the surface of water you can dive in, following a flying route (other plugins use flying routes for underwater destinations) whose next point is at least 1 yalm below you, vnavmesh does what pressing \"Flying/Diving: Descend\" does. At most 3 tries, 4.5 seconds apart; if you are still not diving after that, the path stops and a chat message tells you to dive yourself. Diving must already be unlocked on the character. Flying into the water from above and surfacing are handled by the game itself and are not affected. Off = unchanged.".Loc());
     }
 
     private static readonly DtrClickAction[] DtrActions = Enum.GetValues<DtrClickAction>();

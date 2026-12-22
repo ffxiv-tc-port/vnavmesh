@@ -68,6 +68,8 @@ public unsafe class OverrideMovement : IDisposable
     internal InputSample LastOverrideWrite;
     internal long DetourCalls;
     internal long AdditiveDetourCalls;
+    // 自動潛水的「遊戲正在處理輸入」代理指標：RMIWalk 在 movementAllowed 為真時寫入方向的時刻（Environment.TickCount64）。
+    internal long LastWalkWriteMs = long.MinValue / 2;
 
     private static void RecordSample(ref InputSample s, long seq, float left, float forward, float up, byte additive, bool gameReadsInput, bool fly)
     {
@@ -197,6 +199,7 @@ public unsafe class OverrideMovement : IDisposable
                 *sumLeft = dir.X;
                 *sumForward = dir.Y;
                 RecordSample(ref LastOverrideWrite, seq, dir.X, dir.Y, 0, bAdditiveUnk, movementAllowed, false);
+                LastWalkWriteMs = Environment.TickCount64;
             }
         }
         catch (Exception ex)
