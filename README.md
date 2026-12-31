@@ -51,7 +51,13 @@
 原作 [awgil](https://github.com/awgil/ffxiv_navmesh)。
 本分支為 [ffxiv-tc-port](https://github.com/ffxiv-tc-port) 針對台服官方繁中版維護的移植版。
 
-授權：上游未附授權。
+## 授權
+
+- **本 repo 沒有涵蓋全部內容的單一授權。** 上游 [awgil/ffxiv_navmesh](https://github.com/awgil/ffxiv_navmesh) 沒有附授權，上游原有程式碼的權利仍屬原作者；我們無權替它授權，下面的 AGPL 也不涵蓋它。
+- **ffxiv-tc-port 新增與修改的部分**（相對上游 commit `56401ae`）以 **AGPL-3.0-or-later** 授權，全文見 [AGPL-3.0.txt](AGPL-3.0.txt)。
+- **取自其他專案的部分不在 AGPL 範圍內**，照各自的授權或權利狀態：Navex 的部分維持 BSD-3-Clause，清單與聲明見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+AGPL-3.0-or-later covers only the additions and modifications made by ffxiv-tc-port; the original upstream vnavmesh code has no declared license and remains the property of its authors, and third-party material keeps its own terms.
 
 ## 第三方來源
 

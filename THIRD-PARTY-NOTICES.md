@@ -1,8 +1,33 @@
 # Third-party notices
 
 This repository (vnavmesh, ffxiv-tc-port fork) includes material from the projects listed below.
-Each entry gives the source, the exact commit the material was taken from, and the license text
-that applies to that material.
+Where a source has a license, its entry gives the exact commit the material was taken from and the
+license text that applies to that material.
+
+## Scope of this fork's own license
+
+- The additions and modifications made by ffxiv-tc-port (relative to upstream commit
+  `56401aef5e45ab3b8a4f20c5368d05ef33a4a451`) are licensed under AGPL-3.0-or-later. Full text:
+  `AGPL-3.0.txt` in the repository root (https://github.com/ffxiv-tc-port/vnavmesh/blob/HEAD/AGPL-3.0.txt).
+- That license does not cover the original upstream code or any material from the sources listed below,
+  and it does not grant any rights to them.
+
+## vnavmesh (upstream)
+
+- Source: https://github.com/awgil/ffxiv_navmesh
+- License: none declared. All rights in the original code remain with awgil and the upstream contributors.
+
+## Other vnavmesh forks and visland
+
+- https://github.com/AtmoOmen/ffxiv_navmesh-cn : per-territory navmesh customization data (coordinates).
+- https://github.com/d12frosted/ffxiv_navmesh : path corridor and flight path straightening code.
+- https://github.com/awgil/ffxiv_visland : the small localization helper was adapted from it.
+- License: none declared by any of them. Rights remain with their respective authors. Files that contain
+  this material say so in a comment.
+
+## DotRecast
+
+- Included as the git submodule `DotRecast`; zlib license, full text in `DotRecast/LICENSE.txt`.
 
 ## Navex
 
